@@ -122,6 +122,17 @@ struct Content: View {
           } label: {
             Label(tr("Home", "个人文件夹"), systemImage: "house")
           }.buttonStyle(.plain)
+          if !store.grantedFolders.isEmpty {
+            DisclosureGroup {
+              ForEach(store.grantedScanLocations) { folder in
+                Button { store.start(folder.url) } label: {
+                  Label(folder.name, systemImage: "folder")
+                }.buttonStyle(.plain).help(folder.url.path)
+              }
+            } label: {
+              Label(tr("Allowed Folders", "已允许的文件夹"), systemImage: "folder.badge.checkmark")
+            }
+          }
         }
         Section(tr("Disks", "磁盘")) {
           ForEach(store.volumes) { volume in
@@ -137,15 +148,6 @@ struct Content: View {
                 ).foregroundStyle(.secondary)
               }
             }.buttonStyle(.plain).padding(.vertical, 4)
-          }
-        }
-        if !store.grantedFolders.isEmpty {
-          Section(tr("Allowed Folders", "已允许的文件夹")) {
-            ForEach(store.grantedFolders, id: \.self) { folder in
-              Button { store.start(folder) } label: {
-                Label(folder.lastPathComponent, systemImage: "folder")
-              }.buttonStyle(.plain).help(folder.path)
-            }
           }
         }
         if store.root != nil {
@@ -445,50 +447,152 @@ struct AccessSetup: View {
     }
   }
 
-  private var folderRequests: some View {
-    let locations = store.scanPermissionLocations
-    return VStack(alignment: .leading, spacing: 8) {
-      if !locations.isEmpty {
-        ScrollView {
-          LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-            ForEach(locations) { location in
-              let status = store.folderAccessStatus(location.url)
-              HStack {
-                Text(location.name).lineLimit(1)
-                Spacer()
-                Text(folderStatus(status)).foregroundStyle(.secondary)
-                if status != .allowed {
-                  Button(tr("Request Access", "请求访问")) {
-                    store.requestFolderAccess([location.url])
-                  }
-                  .accessibilityLabel(tr("Request access to \(location.name)", "请求访问\(location.name)"))
-                }
-              }
-            }
-          }
-        }.frame(height: min(CGFloat((locations.count + 1) / 2) * 28, 140))
+  private func folderRequests(_ locations: [ScanPermissionLocation]) -> some View {
+    let pending = locations.filter { store.folderAccessStatus($0.url) != .allowed }
+    let approved = store.accessScope == .fullDisk
+      ? locations.count - pending.count : store.grantedFolders.count
+    return VStack(alignment: .leading, spacing: 10) {
+      if let current = pending.first(where: { store.folderAccessStatus($0.url) == .requesting }) {
+        Text(tr("Waiting for macOS to confirm \(current.name).",
+          "等待 macOS 确认「\(current.name)」的访问权限。"))
+          .font(.callout).foregroundStyle(.secondary)
+          .accessibilityAddTraits(.updatesFrequently)
       }
-      HStack {
-        if locations.contains(where: { store.folderAccessStatus($0.url) != .allowed }) {
-          Button(tr("Request in Order", "依次请求访问…")) {
-            store.requestFolderAccess(locations.map(\.url))
+      HStack(spacing: 12) {
+        if !pending.isEmpty {
+          Button(tr("Request Access in Order…", "依次请求访问…")) {
+            store.requestFolderAccess(pending.map(\.url))
           }
         }
-        Button(tr("Choose Other Folders…", "选择其他文件夹…")) { store.selectAccessibleFolders() }
-        if locations.contains(where: { store.folderAccessStatus($0.url) == .denied }) {
-          Button(tr("Open Files and Folders Settings", "打开文件与文件夹设置")) {
-            store.openPrivacySettings("Privacy_FilesAndFolders")
+        Button(tr("Add Other Folders…", "添加其他文件夹…")) { store.selectAccessibleFolders() }
+          .buttonStyle(.link)
+      }
+      if !locations.isEmpty {
+        DisclosureGroup {
+          ScrollView {
+            VStack(spacing: 0) {
+              ForEach(locations) { location in
+                let status = store.folderAccessStatus(location.url)
+                HStack(spacing: 10) {
+                  Label(location.name, systemImage: "folder")
+                    .lineLimit(1).labelStyle(.titleAndIcon)
+                  Spacer()
+                  Text(folderStatus(status)).foregroundStyle(.secondary)
+                  if status != .allowed {
+                    Button(tr("Request", "请求")) { store.requestFolderAccess([location.url]) }
+                      .buttonStyle(.link)
+                      .accessibilityLabel(tr("Request access to \(location.name)", "请求访问\(location.name)"))
+                  }
+                }
+                .frame(minHeight: 28)
+                Divider()
+              }
+            }.padding(.trailing, 8)
+          }.frame(height: min(CGFloat(locations.count) * 29, 180)).padding(.top, 5)
+          if pending.contains(where: { store.folderAccessStatus($0.url) == .denied }) {
+            Button(tr("Open Files and Folders Settings", "打开文件与文件夹设置")) {
+              store.openPrivacySettings("Privacy_FilesAndFolders")
+            }.buttonStyle(.link).padding(.top, 6)
           }
-        }
+        } label: {
+          HStack {
+            Text(store.accessScope == .fullDisk
+              ? tr("Mounted Volumes", "已挂载的卷") : tr("Folder Permissions", "文件夹权限明细"))
+            Spacer()
+            Text(approved > 0 ? tr("\(approved) locations allowed", "已允许 \(approved) 个位置")
+              : tr("\(locations.count) locations", "\(locations.count) 个位置"))
+              .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+          }
+        }.font(.callout).id(store.accessScope)
       }
     }
   }
 
+  private var fullDiskSetup: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Label(tr("Full Disk Access", "完全磁盘访问权限"), systemImage: "internaldrive")
+          .font(.headline)
+        Spacer()
+        Text(store.fullDiskAccess == true ? tr("Verified", "已确认") : tr("Unverified", "待确认"))
+          .font(.callout).foregroundStyle(.secondary)
+      }
+      if store.fullDiskAccess != true {
+        Text(tr(
+          "In Privacy & Security → Full Disk Access, click +. Press ⇧⌘G, paste the copied folder path, and select Tessera for Mac. Turn on access, then return here.",
+          "在「隐私与安全 → 完全磁盘访问权限」中点「＋」。按 ⇧⌘G，粘贴已复制的目录路径，再选择 Tessera for Mac 并打开权限开关。"))
+          .font(.callout).foregroundStyle(.secondary)
+      }
+      HStack(spacing: 12) {
+        Button(tr("Open Settings and Copy App Location", "打开设置并复制应用位置")) {
+          store.openFullDiskAccessSettings()
+        }
+        Button(tr("Check Again", "重新检查")) { store.refreshAccessSetup() }
+          .buttonStyle(.link)
+      }
+    }
+  }
+
+  private var scanSetup: some View {
+    let locations = store.scanPermissionLocations
+    return GroupBox {
+      VStack(alignment: .leading, spacing: 12) {
+        Picker(tr("Scan Scope", "扫描范围"), selection: $store.accessScope) {
+          Text(tr("Whole Disk", "扫描整盘")).tag(ScanAccessScope.fullDisk)
+          Text(tr("Selected Folders", "所选文件夹")).tag(ScanAccessScope.folders)
+        }.pickerStyle(.segmented).labelsHidden()
+
+        if store.accessScope == .fullDisk {
+          fullDiskSetup
+          if !locations.isEmpty || (store.fullDiskAccess == true && !store.scanAccessReady) {
+            Divider()
+            folderRequests(locations)
+          }
+        } else {
+          Text(tr("macOS asks for each protected location in turn.", "macOS 会逐项询问受保护位置的访问权限。"))
+            .font(.callout).foregroundStyle(.secondary)
+          folderRequests(locations)
+        }
+        if store.pendingScan != nil && !store.scanAccessReady {
+          Text(tr("Allow the requested location to start scanning.", "请先允许访问待扫描的位置。"))
+            .font(.callout).foregroundStyle(.secondary)
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+    }
+  }
+
+  private var finderSetup: some View {
+    GroupBox {
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          Label(tr("Empty Trash", "清空废纸篓"), systemImage: "trash").font(.headline)
+          Spacer()
+          Text(finderStatus).font(.callout).foregroundStyle(.secondary)
+        }
+        Text(tr("Emptying Trash uses Finder automation.", "清空废纸篓需要 Finder 自动化权限。"))
+          .font(.callout).foregroundStyle(.secondary)
+        HStack(spacing: 12) {
+          if store.finderAccess == .denied {
+            Button(tr("Open Automation Settings", "打开自动化设置")) {
+              store.openPrivacySettings("Privacy_Automation")
+            }.buttonStyle(.link)
+          }
+          if store.finderAccess != .allowed || store.skipFinderAccess {
+            Button(tr("Authorize Finder…", "授权 Finder…")) { store.requestFinderAccess() }
+          }
+          if store.finderAccess != .allowed && !store.skipFinderAccess {
+            Button(tr("Skip Empty Trash", "暂不启用")) { store.omitFinderAccess() }
+              .buttonStyle(.link)
+          }
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+    }
+  }
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Label(tr("Scan and Cleanup Permissions", "扫描与清理权限"),
-        systemImage: "externaldrive.badge.checkmark")
-        .font(.title2)
+    VStack(alignment: .leading, spacing: 14) {
+      Text(tr("Scan and Cleanup Permissions", "扫描与清理权限"))
+        .font(.title2.weight(.semibold))
       if let location = store.pendingScan {
         HStack {
           let name = location.lastPathComponent
@@ -496,71 +600,11 @@ struct AccessSetup: View {
             .lineLimit(1).foregroundStyle(.secondary).help(location.path)
           Spacer()
           Button(tr("Cancel This Scan", "取消这次扫描")) { store.cancelPendingScan() }
-            .disabled(store.accessSetupBusy)
+            .buttonStyle(.link).disabled(store.accessSetupBusy)
         }
       }
-      GroupBox {
-        VStack(alignment: .leading, spacing: 10) {
-          Picker(tr("Scan scope", "扫描范围"), selection: $store.accessScope) {
-            Text(tr("Selected Folders", "所选文件夹")).tag(ScanAccessScope.folders)
-            Text(tr("Full Disk Access", "完全磁盘访问")).tag(ScanAccessScope.fullDisk)
-          }.pickerStyle(.radioGroup)
-          if store.accessScope == .fullDisk {
-            Text(tr(
-              "Enable Tessera in Full Disk Access in System Settings. To scan an external or mounted network volume, select it below. macOS may ask you to reopen Tessera.",
-              "在系统设置的「完全磁盘访问权限」中启用 Tessera。外置卷或已挂载的网络卷可在下方选择。系统可能要求重新打开 Tessera。"))
-            HStack {
-              Button(tr("Open Full Disk Access", "打开完全磁盘访问设置")) {
-                store.openPrivacySettings("Privacy_AllFiles")
-              }
-              Button(tr("Check Again", "重新检查")) { store.refreshAccessSetup() }
-              Text(store.fullDiskAccess == true ? tr("Access verified", "访问检查通过")
-                : tr("Access unverified", "访问尚未确认"))
-                .foregroundStyle(.secondary)
-            }
-          } else {
-            Text(tr(
-              "Request access to your folders in order, or choose other locations.",
-              "可以依次请求访问常用文件夹，也可以选择其他位置。"))
-          }
-          folderRequests
-          if !store.grantedFolders.isEmpty {
-            Text(tr("\(store.grantedFolders.count) folders selected",
-              "已选择 \(store.grantedFolders.count) 个文件夹"))
-              .font(.caption).foregroundStyle(.secondary)
-          }
-          if store.pendingScan != nil && !store.scanAccessReady {
-            Text(tr("Authorize the requested location to begin scanning.",
-              "请先允许访问待扫描的位置。"))
-              .font(.callout).foregroundStyle(.secondary)
-          }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
-      }.disabled(store.accessSetupBusy)
-      GroupBox {
-        VStack(alignment: .leading, spacing: 10) {
-          HStack {
-            Text(tr("Finder Automation", "Finder 自动化")).font(.headline)
-            Spacer()
-            Text(finderStatus).foregroundStyle(.secondary)
-          }
-          Text(tr(
-            "This permission enables Empty Trash. You can authorize it now or skip it and use the scan and Move to Trash features.",
-            "此权限用于「清空废纸篓」。你可以现在授权，也可跳过并使用扫描和「移入废纸篓」。"))
-          HStack {
-            if store.finderAccess == .denied {
-              Button(tr("Open Automation Settings", "打开自动化设置")) {
-                store.openPrivacySettings("Privacy_Automation")
-              }
-            }
-            if store.finderAccess != .allowed || store.skipFinderAccess {
-              Button(tr("Authorize Finder…", "授权 Finder…")) { store.requestFinderAccess() }
-            }
-            if store.finderAccess != .allowed && !store.skipFinderAccess {
-              Button(tr("Skip Empty Trash", "跳过清空废纸篓功能")) { store.omitFinderAccess() }
-            }
-          }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
-      }.disabled(store.accessSetupBusy)
+      scanSetup.disabled(store.accessSetupBusy)
+      finderSetup.disabled(store.accessSetupBusy)
       if let notice = store.accessSetupNotice {
         Text(notice).font(.callout).foregroundStyle(.secondary)
       }
@@ -576,7 +620,7 @@ struct AccessSetup: View {
       }
     }
     .padding(24)
-    .frame(width: 610)
+    .frame(width: 520)
     .interactiveDismissDisabled()
     .onAppear { store.refreshAccessSetup() }
     .onChange(of: store.accessScope) { _, _ in store.refreshAccessSetup() }

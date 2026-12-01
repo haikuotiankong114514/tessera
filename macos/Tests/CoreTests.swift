@@ -180,5 +180,13 @@ import Foundation
     reopened.start(first)
     try wait { reopened.status.done }
     reopened.close()
+
+    preferences.set(true, forKey: "tessera.fullDiskSetupPending.v2")
+    let resumed = Store(requireAccessSetup: true, preferences: preferences)
+    assert(resumed.accessSetupPresented && resumed.accessScope == .fullDisk,
+      "relaunching from System Settings should resume Full Disk Access setup")
+    resumed.cancelAccessSetup()
+    assert(!resumed.accessSetupPresented && resumed.accessScope == .folders)
+    assert(!preferences.bool(forKey: "tessera.fullDiskSetupPending.v2"))
   }
 }

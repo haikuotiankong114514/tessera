@@ -242,6 +242,7 @@ enum FinderAccess {
   private let preferences: UserDefaults
   private var pendingScanForce = false
   private static let accessScopeKey = "tessera.scanAccessScope.v2"
+  private static let fullDiskSetupPendingKey = "tessera.fullDiskSetupPending.v2"
   private static let skipFinderAccessKey = "tessera.skipFinderAccess.v2"
   private static let folderBookmarksKey = "tessera.grantedFolders.v1"
 
@@ -258,8 +259,7 @@ enum FinderAccess {
     !accessSetupBusy && scanAccessReady && (finderAccess == .allowed || skipFinderAccess)
   }
 
-  var scanPermissionLocations: [ScanPermissionLocation] {
-    guard accessScope == .folders else { return mountedPermissionLocations }
+  private var commonScanPermissionLocations: [ScanPermissionLocation] {
     let fm = FileManager.default
     let standard: [(FileManager.SearchPathDirectory, String)] = [
       (.desktopDirectory, tr("Desktop", "桌面")),
@@ -276,7 +276,20 @@ enum FinderAccess {
     }
     let iCloud = ScanPermissionLocation(name: tr("iCloud Drive", "iCloud 云盘"),
       url: fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs"))
-    return folders + [iCloud] + mountedPermissionLocations
+    return folders + [iCloud]
+  }
+
+  var scanPermissionLocations: [ScanPermissionLocation] {
+    accessScope == .folders
+      ? commonScanPermissionLocations + mountedPermissionLocations : mountedPermissionLocations
+  }
+
+  var grantedScanLocations: [ScanPermissionLocation] {
+    let named = commonScanPermissionLocations + mountedPermissionLocations
+    return grantedFolders.map { url in
+      let name = named.first { $0.url.standardizedFileURL.path == url.path }?.name
+      return ScanPermissionLocation(name: name ?? url.lastPathComponent, url: url)
+    }
   }
 
   func folderAccessStatus(_ url: URL) -> FolderAccessStatus {
@@ -314,9 +327,10 @@ enum FinderAccess {
     super.init()
     if requireAccessSetup {
       restoreFolderAccess()
-      accessScope = savedAccessScope ?? .folders
+      let resumingFullDiskSetup = preferences.bool(forKey: Self.fullDiskSetupPendingKey)
+      accessScope = resumingFullDiskSetup ? .fullDisk : savedAccessScope ?? .folders
       skipFinderAccess = preferences.bool(forKey: Self.skipFinderAccessKey)
-      accessSetupPresented = savedAccessScope == nil
+      accessSetupPresented = resumingFullDiskSetup || savedAccessScope == nil
     }
     reloadVolumes()
     NotificationCenter.default.addObserver(
@@ -795,6 +809,7 @@ enum FinderAccess {
     cancelPendingScan()
     accessScope = savedAccessScope ?? .folders
     skipFinderAccess = preferences.bool(forKey: Self.skipFinderAccessKey)
+    preferences.removeObject(forKey: Self.fullDiskSetupPendingKey)
     accessSetupNotice = nil
     accessSetupPresented = false
   }
@@ -808,6 +823,7 @@ enum FinderAccess {
     guard canFinishAccessSetup else { return }
     preferences.set(accessScope.rawValue, forKey: Self.accessScopeKey)
     preferences.set(skipFinderAccess, forKey: Self.skipFinderAccessKey)
+    preferences.removeObject(forKey: Self.fullDiskSetupPendingKey)
     accessSetupNotice = nil
     accessSetupPresented = false
     startPendingScan()
@@ -947,8 +963,18 @@ enum FinderAccess {
     }
   }
 
+  func openFullDiskAccessSettings() {
+    // System Settings may ask the user to restart Tessera after enabling access.
+    if fullDiskAccess != true { preferences.set(true, forKey: Self.fullDiskSetupPendingKey) }
+    let location = Bundle.main.bundleURL.deletingLastPathComponent().path
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(location, forType: .string)
+    openPrivacySettings("Privacy_AllFiles")
+  }
+
   func openPrivacySettings(_ section: String) {
-    let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(section)")!
+    let url = URL(
+      string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(section)")!
     if !NSWorkspace.shared.open(url) {
       NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
     }

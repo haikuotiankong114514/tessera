@@ -59,7 +59,9 @@ snapshots, shared capacity and unreadable directories can make these totals
 mismatch volume usage; the inspector shows capacity separately. Scanning works
 without Full Disk Access for selected folders. Scan and Cleanup Permissions
 checks the requested scan location before starting. Open it again from Help
-to add locations or authorize Finder. Setup requests Finder automation only
+to add locations or authorize Finder. For a whole-disk scan, open Full Disk
+Access from setup and use the add button to select Tessera from the copied
+folder path. Setup requests Finder automation only
 when you choose to authorize it. Empty Trash has a separate confirmation and
 affects the entire user's Trash.
 
