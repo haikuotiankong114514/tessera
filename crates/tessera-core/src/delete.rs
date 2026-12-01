@@ -188,12 +188,12 @@ pub fn restore(
         let mut t = tree.write().unwrap_or_else(PoisonError::into_inner);
         for (item, rep) in todo.into_iter().zip(reports) {
             if exists(&item.path) {
-                let n = *t.node(item.node);
+                let n = t.node(item.node);
                 let parent_live = !t.is_deleted(n.parent);
-                let dup = parent_live && t.find_child(n.parent, t.name(item.node)).is_some();
+                let dup = parent_live && t.find_child(n.parent, &t.name(item.node)).is_some();
                 // A watcher event may already have added it again.
                 if dup || t.restore_deleted(item.node) {
-                    res.bytes = res.bytes.wrapping_add(if dup { 0 } else { n.size });
+                    res.bytes = res.bytes.wrapping_add(if dup { 0 } else { n.size() });
                     res.ok.push(item.node);
                     continue;
                 }
@@ -234,7 +234,7 @@ pub fn empty_recycle_bin(
     };
     let bin = {
         let t = tree.read().unwrap_or_else(PoisonError::into_inner);
-        let same_drive = is_root_name(t.name(NodeId::ROOT))
+        let same_drive = is_root_name(&t.name(NodeId::ROOT))
             && resolved_key(&wide(&node_path(&t, NodeId::ROOT))) == resolved_key(&wide(root));
         same_drive
             .then(|| t.find_child(NodeId::ROOT, b"$Recycle.Bin"))
@@ -340,12 +340,12 @@ impl Tree {
         if id == NodeId::ROOT || id.index() >= self.len() {
             return false;
         }
-        let n = *self.node(id);
+        let n = self.node(id);
         if !n.is_deleted() || self.is_deleted(n.parent) {
             return false;
         }
-        self.node_mut(id).flags.remove(NodeFlags::DELETED);
-        self.add_to_ancestors(n.parent, n.size, n.logical);
+        self.slot_mut(id).flags.remove(NodeFlags::DELETED);
+        self.add_to_ancestors(n.parent, n.size(), n.logical());
         true
     }
 }
@@ -430,10 +430,10 @@ fn remove(
 
     let mut t = tree.write().unwrap_or_else(PoisonError::into_inner);
     for &id in &to_mark {
-        let n = *t.node(id);
+        let n = t.node(id);
         // The watcher may have marked it already; the bytes are freed anyway.
         if t.mark_deleted(id) || n.is_deleted() {
-            res.bytes = res.bytes.wrapping_add(n.size);
+            res.bytes = res.bytes.wrapping_add(n.size());
         }
     }
     // Report every requested id once, in request order.
@@ -482,7 +482,7 @@ fn reconcile(
             }
             kids.extend(
                 t.children(d)
-                    .map(|c| (c, name_os(t.name(c)), t.node(c).is_dir())),
+                    .map(|c| (c, name_os(&t.name(c)), t.node(c).is_dir())),
             );
         }
         if kids.len() > *budget {
@@ -532,9 +532,9 @@ fn node_path(t: &Tree, id: NodeId) -> PathBuf {
         // `Tree::path` joins with `\`; build a native path instead.
         let mut chain: Vec<NodeId> = std::iter::once(id).chain(t.ancestors(id)).collect();
         chain.reverse();
-        let mut p = PathBuf::from(name_os(t.name(chain[0])));
+        let mut p = PathBuf::from(name_os(&t.name(chain[0])));
         for &n in &chain[1..] {
-            p.push(name_os(t.name(n)));
+            p.push(name_os(&t.name(n)));
         }
         p
     }

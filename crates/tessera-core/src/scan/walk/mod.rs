@@ -22,7 +22,8 @@
 //!   their provider for anything.
 //! * Entries go into a worker-local [`EntryBatch`]. The batch is inserted
 //!   with one [`Tree::add_children`](crate::Tree::add_children) call under
-//!   the tree's write lock, which is never held during a system call. Huge
+//!   the tree's write lock, which is never held during a system call. Once
+//!   the tree compresses names, workers encode them before taking the lock. Huge
 //!   directories are inserted in slices of 4096 entries to bound the
 //!   batch's memory. The returned id range names the new child
 //!   directories, which become new tasks.
@@ -49,6 +50,7 @@ use std::sync::{Mutex, PoisonError, RwLockWriteGuard};
 use std::time::Instant;
 
 use super::{ScanMode, ScanOptions, ScanProgress, ScanSummary};
+use crate::tree::Encoder;
 use crate::{EntryBatch, Error, NodeFlags, NodeId, Result, SharedTree, Tree};
 
 use links::LinkSet;
@@ -99,10 +101,17 @@ pub fn scan_into(
 }
 
 /// Default worker count: directory listing waits on the disk as much as it
-/// computes, so twice the logical CPUs, within [4, 32].
+/// computes, so twice the logical CPUs, within [4, 16].
+///
+/// More than 16 does not help: Windows opens and closes directories at a
+/// rate that stops growing there (measured on a 16-core machine with an
+/// NVMe drive: about 40,000 directories a second from 16 threads up to 256,
+/// with a warm or an empty file cache alike), and the extra threads only
+/// queue up inside the kernel. 16 threads were 7% faster than 32 there and
+/// spent half the CPU time.
 pub fn default_threads() -> usize {
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-    (cpus * 2).clamp(4, 32)
+    (cpus * 2).clamp(4, 16)
 }
 
 /// How hard links are detected (see [`links`]).
@@ -162,6 +171,10 @@ fn walk(
         n => n,
     };
     let cluster = caps.as_ref().map_or(4096, |c| c.cluster);
+    // only a tree not yet filled takes it (not one the watcher adds to)
+    tree.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_cluster_size(cluster);
     let ctx = Ctx::new(tree, progress, link_mode, tweaks.level, cluster, threads);
     let caller = threads;
     let win32_root = nt::win32_root(&root);
@@ -289,6 +302,9 @@ struct Pending {
     files: u64,
     dirs: u64,
     bytes: u64,
+    /// The tree's name encoder once it has one: names are encoded here,
+    /// outside the tree's lock.
+    encoder: Option<Encoder>,
 }
 
 impl Scratch {
@@ -522,8 +538,8 @@ impl Sink<'_, '_, '_, '_> {
             p.subdirs
                 .push((p.batch.len() as u32, start..p.names.len(), open));
         }
-        let mtime = crate::tree::mtime_from_filetime(e.last_write);
-        p.batch.push_utf16(e.name, size, logical, flags, mtime);
+        p.batch
+            .push_utf16(e.name, size, logical, flags, e.last_write);
         if is_dir {
             p.dirs += 1;
         } else {
@@ -541,7 +557,17 @@ impl Sink<'_, '_, '_, '_> {
         if p.batch.is_empty() {
             return;
         }
-        let ids = self.ctx.write_tree().add_children(self.job.node, &p.batch);
+        if let Some(enc) = &p.encoder {
+            p.batch.encode_names(enc);
+        }
+        let ids = {
+            let mut tree = self.ctx.write_tree();
+            let ids = tree.add_children(self.job.node, &p.batch);
+            if p.encoder.is_none() {
+                p.encoder = tree.name_encoder();
+            }
+            ids
+        };
         let ctx = self.ctx;
         ctx.files.fetch_add(p.files, Relaxed);
         ctx.dirs.fetch_add(p.dirs, Relaxed);

@@ -1,7 +1,7 @@
 //! Collects parsed records and builds the [`Tree`] from them (portable).
 //!
 //! Memory during the scan, per MFT record slot: 8 B on-disk size + 8 B
-//! logical size + 4 B sequence/flags, plus 16 B per name and the name bytes
+//! logical size + 4 B sequence/flags + 1 B age, plus 16 B per name and the name bytes
 //! themselves, which go straight into the final tree's [`NamePool`] so they
 //! are never copied again. The tree is then built breadth first: every
 //! directory's children are pushed together, so siblings are contiguous
@@ -14,8 +14,9 @@ use std::sync::atomic::Ordering;
 use rayon::slice::ParallelSliceMut;
 
 use super::parser::*;
+use crate::category;
 use crate::scan::{FrnIndex, ScanProgress};
-use crate::tree::{ChunkedVec, NamePool, Node, NodeFlags, NodeId, Tree};
+use crate::tree::{Encoder, NamePool, NodeFlags, NodeId, Tree};
 
 /// One name of a record, waiting to become a node.
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +24,10 @@ struct Entry {
     parent: u32,
     rec: u32,
     name_off: u32,
-    name_len: u16,
+    /// Stored length of the name (bits 0..12; an NTFS name has at most 255
+    /// UTF-16 units, so at most 1,530 bytes stored) and its
+    /// [`category::name_code`] (bits 12..16).
+    len_code: u16,
     parent_seq: u16,
 }
 
@@ -38,7 +42,10 @@ struct Extra {
 
 /// Per-record facts merged from all parsed batches, in record order.
 pub(crate) struct Accum {
-    root_name: Vec<u8>,
+    /// Where the root's name is in `names`.
+    root: (u32, u16),
+    /// The volume's cluster size in bytes.
+    cluster: u64,
     names: NamePool,
     /// On-disk bytes of the unnamed stream, per record.
     size: Vec<u64>,
@@ -46,8 +53,10 @@ pub(crate) struct Accum {
     logical: Vec<u64>,
     /// Sequence number (low 16 bits) and parser flags (high 16 bits).
     meta: Vec<u32>,
-    /// Last write time per record ([`crate::Node::mtime`] units).
-    mtime: Vec<u32>,
+    /// [`crate::age`] byte per record, as seen at `now`.
+    age: Vec<u8>,
+    /// The FILETIME the ages count back from.
+    now: u64,
     entries: Vec<Entry>,
     extras: HashMap<u32, Extra>,
     corrupt: u64,
@@ -67,23 +76,30 @@ pub(crate) struct Built {
 
 impl Accum {
     /// `records`: number of MFT record slots; `expected_names`: a capacity
-    /// hint (records in use).
-    pub fn new(root_name: &[u8], records: usize, expected_names: usize) -> Accum {
+    /// hint (records in use); `cluster`: the volume's cluster size.
+    pub fn new(root_name: &[u8], records: usize, expected_names: usize, cluster: u64) -> Accum {
         let mut names = NamePool::with_dedup();
-        names.push(root_name);
+        let root = names.push(root_name);
         Accum {
-            root_name: root_name.to_vec(),
+            root,
+            cluster,
             names,
             size: vec![0; records],
             logical: vec![0; records],
             meta: vec![0; records],
-            mtime: vec![0; records],
+            age: vec![0; records],
+            now: crate::age::now_filetime(),
             // Headroom for hard links (WinSxS has many); capacity that is
             // never touched is never resident.
             entries: Vec::with_capacity(expected_names + expected_names / 4 + 16),
             extras: HashMap::new(),
             corrupt: 0,
         }
+    }
+
+    /// The name pool's encoder once it encodes names, for the parser threads.
+    pub fn name_encoder(&self) -> Option<Encoder> {
+        self.names.encoder()
     }
 
     /// Merges one parsed batch. Batches may arrive in any order; merging is
@@ -110,21 +126,30 @@ impl Accum {
             self.meta[i] = m | (u32::from(r.flags) << 16);
             self.size[i] = self.size[i].wrapping_add(r.size);
             self.logical[i] = self.logical[i].wrapping_add(r.logical);
-            if r.mtime != 0 {
-                self.mtime[i] = r.mtime;
+            if r.modified != 0 {
+                self.age[i] = crate::age::byte_of_filetime(r.modified, self.now);
             }
             bytes = bytes.wrapping_add(r.size);
         }
-        for nf in &b.names {
+        for (k, nf) in b.names.iter().enumerate() {
             if nf.rec as usize >= n {
                 continue;
             }
-            let name_off = self.names.push(b.name(nf));
+            let name = b.name(nf);
+            let (name_off, name_len) = match b.encoded_name(k) {
+                Some((encoded, enc)) => self.names.push_encoded(name, encoded, enc),
+                None => self.names.push(name),
+            };
+            let code = match b.name_codes.get(k) {
+                Some(&c) => c,
+                None => category::name_code(name),
+            };
+            debug_assert!(name_len < 1 << 12);
             self.entries.push(Entry {
                 parent: nf.parent,
                 rec: nf.rec,
                 name_off,
-                name_len: nf.len,
+                len_code: name_len | u16::from(code) << 12,
                 parent_seq: nf.parent_seq,
             });
         }
@@ -166,20 +191,23 @@ impl Tree {
     /// Record 5 (the root directory) becomes node 0 and keeps the scanned
     /// root's name. Every directory's children are appended in one go, so
     /// sibling lists are runs of consecutive ids. While a node waits in
-    /// the queue (the arena itself is the queue), its `mtime` field holds
-    /// its record number; the real time replaces it when it is dequeued. A record reached through a second name becomes a
+    /// the queue (the arena itself is the queue), its `first_child` field
+    /// holds its record number until it is dequeued. A record reached
+    /// through a second name becomes a
     /// `HARDLINK` node with zero sizes (or is skipped if it is a directory,
     /// which can only happen on a corrupt volume), so every record is
     /// counted once and cycles cannot be entered. Records never reached
     /// from the root are not in the tree.
     fn build_from_mft(acc: Accum) -> Built {
         let Accum {
-            root_name,
+            root,
+            cluster,
             names,
             size,
             logical,
             meta,
-            mtime,
+            age,
+            now,
             mut entries,
             extras,
             corrupt,
@@ -190,28 +218,8 @@ impl Tree {
         // The name offset breaks ties so the result is deterministic.
         entries.par_sort_unstable_by_key(|e| (e.parent, e.rec, e.name_off));
 
-        let mut tree = Tree {
-            posix_paths: false,
-            #[cfg(target_os = "macos")]
-            identities: Vec::new(),
-            #[cfg(target_os = "macos")]
-            hardlinks: Default::default(),
-            nodes: ChunkedVec::new(),
-            names,
-            changed: 0,
-            journal: Default::default(),
-        };
-        tree.nodes.push(Node {
-            size: 0,
-            logical: 0,
-            parent: NodeId::NONE,
-            first_child: NodeId::NONE,
-            next_sibling: NodeId::NONE,
-            name_off: 0,
-            name_len: root_name.len() as u16,
-            flags: NodeFlags::DIR,
-            mtime: RECORD_ROOT,
-        });
+        let mut tree = Tree::with_names(names, root, cluster, NodeId(RECORD_ROOT));
+        tree.set_age_now(now);
         let mut frn = vec![u32::MAX; records];
         if (RECORD_ROOT as usize) < records {
             frn[RECORD_ROOT as usize] = 0;
@@ -221,8 +229,12 @@ impl Tree {
         let mut i = 0usize;
         while i < tree.nodes.len() {
             let node = *tree.nodes.get(i);
-            let rec = node.mtime;
-            tree.nodes.get_mut(i).mtime = mtime.get(rec as usize).copied().unwrap_or(0);
+            if !node.is_dir() {
+                i += 1;
+                continue;
+            }
+            let rec = tree.first_child(NodeId(i as u32)).0;
+            tree.set_first_child(NodeId(i as u32), NodeId::NONE);
             let expandable = node.is_dir()
                 && !node.flags.contains(NodeFlags::HARDLINK)
                 && (rec as usize) < records;
@@ -285,22 +297,20 @@ impl Tree {
                 } else {
                     files += 1;
                 }
-                tree.nodes.push(Node {
-                    size: s,
-                    logical: l,
-                    parent: NodeId(i as u32),
-                    first_child: NodeId::NONE,
-                    next_sibling: NodeId(id as u32 + 1),
-                    name_off: e.name_off,
-                    name_len: e.name_len,
-                    flags,
-                    mtime: stash,
-                });
+                tree.push_node(
+                    s,
+                    l,
+                    NodeId(i as u32),
+                    if is_dir { NodeId(stash) } else { NodeId::NONE },
+                    NodeId(id as u32 + 1),
+                    (e.name_off, e.len_code & 0x0FFF),
+                    flags.with_name_cat((e.len_code >> 12) as u8),
+                    if is_dir { crate::age::UNKNOWN } else { age[c] },
+                );
             }
             let last = tree.nodes.len();
-            let p = tree.nodes.get_mut(i);
             if last > first {
-                p.first_child = NodeId(first as u32);
+                tree.set_first_child(NodeId(i as u32), NodeId(first as u32));
                 tree.nodes.get_mut(last - 1).next_sibling = NodeId::NONE;
             }
             i += 1;
@@ -308,16 +318,13 @@ impl Tree {
         drop(entries);
         drop(size);
         drop(logical);
-        drop(mtime);
+        drop(age);
         drop(extras);
 
         // Parents precede children, so one reverse pass sums every directory.
         for id in (1..tree.nodes.len()).rev() {
-            let n = tree.nodes.get(id);
-            let (s, l, p) = (n.size, n.logical, n.parent.index());
-            let parent = tree.nodes.get_mut(p);
-            parent.size = parent.size.wrapping_add(s);
-            parent.logical = parent.logical.wrapping_add(l);
+            let n = tree.node(NodeId(id as u32));
+            tree.wide_mut(n.parent).add_sizes(n.size(), n.logical());
         }
 
         let unplaced = meta
@@ -348,7 +355,7 @@ mod tests {
 
     /// Parses `records` and builds a tree rooted at `R:\`.
     fn build(records: Vec<(u32, Vec<u8>)>, slots: usize) -> Built {
-        let mut acc = Accum::new(b"R:\\", slots, records.len());
+        let mut acc = Accum::new(b"R:\\", slots, records.len(), 4096);
         let progress = ScanProgress::new();
         let mut sorted = records;
         sorted.sort_by_key(|r| r.0);
@@ -405,7 +412,7 @@ mod tests {
             (
                 25,
                 RecordBuilder::new(1024, 25, 1)
-                    .attr(si(0))
+                    .attr(si_at(0, crate::age::now_filetime() - 30 * 864_000_000_000))
                     .attr(file_name(20, 1, "tiny.txt", 3))
                     .attr(data_resident(None, 42))
                     .build(),
@@ -418,15 +425,21 @@ mod tests {
         assert_eq!(t.len(), 7);
         assert_eq!((b.files, b.dirs, b.skipped), (4, 2, 0));
         let a = t.lookup_relative(b"Users\\me\\a.bin").unwrap();
-        assert_eq!((t.node(a).size, t.node(a).logical), (8192, 5000));
+        assert_eq!((t.node(a).size(), t.node(a).logical()), (8192, 5000));
+        assert_eq!(t.node(a).name_cat(), crate::category::name_code(b"a.bin"));
         let me = t.lookup_relative(b"users\\ME").unwrap();
-        assert_eq!((t.node(me).size, t.node(me).logical), (12288, 5010));
+        assert_eq!((t.node(me).size(), t.node(me).logical()), (12288, 5010));
         let users = t.lookup_relative(b"Users").unwrap();
-        assert_eq!(t.node(users).logical, 5010 + 42);
-        assert_eq!(t.node(NodeId::ROOT).size, 12288 + (1 << 20));
+        assert_eq!(t.node(users).logical(), 5010 + 42);
+        assert_eq!(t.node(NodeId::ROOT).size(), 12288 + (1 << 20));
         assert_eq!(b.frn.get(22), Some(a));
         assert_eq!(b.frn.get(5), Some(NodeId::ROOT));
         assert_eq!(b.frn.get(30), None);
+        // The last write time of $STANDARD_INFORMATION becomes the age.
+        let tiny = t.lookup_relative(b"Users\\tiny.txt").unwrap();
+        assert_eq!(t.age(tiny), crate::age::byte_of_days(30.0));
+        assert_eq!(t.age(a), crate::age::UNKNOWN, "no time in the record");
+        assert_eq!(t.age(users), crate::age::UNKNOWN, "folders have none");
         // Parents precede children.
         for id in 1..t.len() {
             assert!(t.node(NodeId(id as u32)).parent.0 < id as u32);
@@ -463,15 +476,15 @@ mod tests {
         t.check_invariants().unwrap();
         // Breadth first: the link closest to the root gets the bytes.
         let root_link = t.lookup_relative(b"link-root.bin").unwrap();
-        assert_eq!(t.node(root_link).size, 4096);
+        assert_eq!(t.node(root_link).size(), 4096);
         assert!(!t.node(root_link).flags.contains(NodeFlags::HARDLINK));
         for p in ["a\\link-shallow.bin", "a\\deeper\\link-deep.bin"] {
             let n = t.lookup_relative(p.as_bytes()).unwrap();
             assert!(t.node(n).flags.contains(NodeFlags::HARDLINK), "{p}");
-            assert_eq!((t.node(n).size, t.node(n).logical), (0, 0));
+            assert_eq!((t.node(n).size(), t.node(n).logical()), (0, 0));
         }
         assert!(t.lookup_relative(b"a\\LINK-S~1.BIN").is_none());
-        assert_eq!(t.node(NodeId::ROOT).size, 4096);
+        assert_eq!(t.node(NodeId::ROOT).size(), 4096);
         assert_eq!(b.frn.get(30), Some(root_link));
         assert_eq!(b.files, 3);
     }
@@ -499,7 +512,7 @@ mod tests {
         t.check_invariants().unwrap();
         assert_eq!(t.len(), 3, "root, ok, kept");
         assert_eq!(b.skipped, 6);
-        assert_eq!(t.node(NodeId::ROOT).logical, 7);
+        assert_eq!(t.node(NodeId::ROOT).logical(), 7);
     }
 
     #[test]
@@ -586,13 +599,13 @@ mod tests {
         t.check_invariants().unwrap();
         let mft = t.lookup_relative(b"$MFT").unwrap();
         assert!(t.node(mft).flags.contains(NodeFlags::METAFILE));
-        assert_eq!(t.node(mft).size, 1 << 20);
+        assert_eq!(t.node(mft).size(), 1 << 20);
         let usn = t.lookup_relative(b"$Extend\\$UsnJrnl").unwrap();
         assert!(t.node(usn).flags.contains(NodeFlags::METAFILE));
-        assert_eq!(t.node(usn).size, 1 << 22, "metafile named streams count");
-        assert_eq!(t.node(usn).logical, 1 << 22, "sparse: logical = on disk");
+        assert_eq!(t.node(usn).size(), 1 << 22, "metafile named streams count");
+        assert_eq!(t.node(usn).logical(), 1 << 22, "sparse: logical = on disk");
         let user = t.lookup_relative(b"user-with-stream").unwrap();
-        assert_eq!((t.node(user).size, t.node(user).logical), (4096, 100));
+        assert_eq!((t.node(user).size(), t.node(user).logical()), (4096, 100));
         assert!(!t.node(user).flags.contains(NodeFlags::METAFILE));
         let j = t.lookup_relative(b"junction").unwrap();
         assert!(
@@ -603,9 +616,9 @@ mod tests {
         let c = t.lookup_relative(b"cloud.docx").unwrap();
         assert!(t.node(c).flags.contains(NodeFlags::CLOUD));
         assert!(!t.node(c).flags.contains(NodeFlags::REPARSE));
-        assert_eq!((t.node(c).size, t.node(c).logical), (0, 1 << 20));
+        assert_eq!((t.node(c).size(), t.node(c).logical()), (0, 1 << 20));
         let w = t.lookup_relative(b"wof.dll").unwrap();
-        assert_eq!((t.node(w).size, t.node(w).logical), (8192, 30_000));
+        assert_eq!((t.node(w).size(), t.node(w).logical()), (8192, 30_000));
         assert!(t.node(w).flags.contains(NodeFlags::COMPRESSED));
     }
 }

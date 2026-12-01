@@ -135,7 +135,12 @@ fn scan_source<R: ReadAt>(
         layout.bitmap = None;
     }
     let in_use = layout.in_use_count() as usize;
-    let mut acc = Accum::new(root_name, layout.records as usize, in_use);
+    let mut acc = Accum::new(
+        root_name,
+        layout.records as usize,
+        in_use,
+        u64::from(geometry.cluster_size),
+    );
     reader::stream_records(src, &layout, tuning, &mut acc, progress)?;
     drop(layout);
     if progress.is_cancelled() {
@@ -150,6 +155,6 @@ fn publish_progress(progress: &ScanProgress, b: &Built) {
     progress.dirs.store(b.dirs, Ordering::Relaxed);
     progress
         .bytes
-        .store(b.tree.node(NodeId::ROOT).size, Ordering::Relaxed);
+        .store(b.tree.node(NodeId::ROOT).size(), Ordering::Relaxed);
     progress.inaccessible.store(b.skipped, Ordering::Relaxed);
 }

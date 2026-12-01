@@ -6,7 +6,7 @@ use std::os::unix::{
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tessera_core::{
     NodeFlags, NodeId, Tree,
@@ -69,13 +69,13 @@ fn bulk_scan_preserves_identity_paths_and_hardlinks() {
         assert!(t.lookup_relative(b"case").is_none());
         let file = t.lookup_relative("目录/file".as_bytes()).unwrap();
         let second = t.lookup_relative(b"second").unwrap();
-        assert_eq!(t.node(file).logical + t.node(second).logical, 9001);
+        assert_eq!(t.node(file).logical() + t.node(second).logical(), 9001);
         assert_eq!(t.native_identity(file), t.native_identity(second));
         assert_eq!(
             t.native_identity(id).unwrap().1,
             fs::symlink_metadata(t.path(id)).unwrap().ino()
         );
-        assert!(t.node(NodeId::ROOT).size > 0);
+        assert!(t.node(NodeId::ROOT).size() > 0);
     }
 }
 #[test]
@@ -86,7 +86,7 @@ fn filenames_roundtrip_raw_bytes() {
     if let Err(e) = written {
         assert_eq!(e.raw_os_error(), Some(libc::EILSEQ)); // APFS rejects invalid UTF-8 at creation.
         let mut t = Tree::for_path(&f.0);
-        let id = t.add_child(NodeId::ROOT, name.as_bytes(), 4, 4, NodeFlags::NONE, 0);
+        let id = t.add_child(NodeId::ROOT, name.as_bytes(), 4, 4, NodeFlags::NONE);
         assert_eq!(t.path(id), f.0.join(name));
         return;
     }
@@ -142,7 +142,7 @@ fn refresh_updates_only_dirty_directories_and_preserves_ids() {
         let t = tree.read().unwrap();
         assert_eq!(t.lookup_relative(b"stable"), Some(stable));
         assert_eq!(t.lookup_relative(b"folder/file"), Some(file));
-        assert_eq!(t.node(file).logical, 16385);
+        assert_eq!(t.node(file).logical(), 16385);
         t.check_invariants().unwrap();
     }
     fs::rename(f.0.join("folder/file"), f.0.join("folder/renamed")).unwrap();
@@ -166,6 +166,29 @@ fn refresh_updates_only_dirty_directories_and_preserves_ids() {
 }
 
 #[test]
+fn refresh_updates_age_when_only_the_modification_time_changes() {
+    let f = Fixture::new();
+    let file = fs::File::create(f.0.join("file")).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60);
+    file.set_modified(old).unwrap();
+    let tree = run(&f.0, 1);
+    let id = {
+        let t = tree.read().unwrap();
+        let id = t.lookup_relative(b"file").unwrap();
+        assert!(t.age(id) > 1);
+        id
+    };
+    assert!(!scan::darwin::refresh(&tree, &f.0).unwrap());
+
+    file.set_modified(SystemTime::now()).unwrap();
+    assert!(scan::darwin::refresh(&tree, &f.0).unwrap());
+    let t = tree.read().unwrap();
+    assert_eq!(t.lookup_relative(b"file"), Some(id));
+    assert_eq!(t.age(id), 1);
+    assert_eq!(t.redated_seq(), 1);
+}
+
+#[test]
 fn hardlink_owner_is_transferred_when_counted_name_disappears() {
     let f = Fixture::new();
     fs::create_dir(f.0.join("one")).unwrap();
@@ -177,7 +200,7 @@ fn hardlink_owner_is_transferred_when_counted_name_disappears() {
         let t = tree.read().unwrap();
         let one = t.lookup_relative(b"one/file").unwrap();
         let two = t.lookup_relative(b"two/link").unwrap();
-        if t.node(one).logical > 0 {
+        if t.node(one).logical() > 0 {
             (t.path(one), two)
         } else {
             (t.path(two), one)
@@ -186,8 +209,8 @@ fn hardlink_owner_is_transferred_when_counted_name_disappears() {
     fs::remove_file(&owner).unwrap();
     scan::darwin::refresh(&tree, owner.parent().unwrap()).unwrap();
     let t = tree.read().unwrap();
-    assert_eq!(t.node(NodeId::ROOT).logical, 12001);
-    assert_eq!(t.node(other).logical, 12001);
+    assert_eq!(t.node(NodeId::ROOT).logical(), 12001);
+    assert_eq!(t.node(other).logical(), 12001);
     t.check_invariants().unwrap();
 }
 
@@ -254,7 +277,7 @@ fn a_new_hardlink_keeps_both_names_after_refresh() {
     let t = tree.read().unwrap();
     assert_eq!(t.lookup_relative(b"original"), Some(original));
     assert!(t.lookup_relative(b"extra").is_some());
-    assert_eq!(t.node(NodeId::ROOT).logical, 8);
+    assert_eq!(t.node(NodeId::ROOT).logical(), 8);
     t.check_invariants().unwrap();
 }
 
@@ -269,7 +292,7 @@ fn deleting_a_hardlink_owners_parent_transfers_its_bytes() {
     let tree = run(&f.0, 1);
     let parent = {
         let t = tree.read().unwrap();
-        if t.node(t.lookup_relative(b"one/file").unwrap()).logical > 0 {
+        if t.node(t.lookup_relative(b"one/file").unwrap()).logical() > 0 {
             "one"
         } else {
             "two"
@@ -278,7 +301,7 @@ fn deleting_a_hardlink_owners_parent_transfers_its_bytes() {
     fs::remove_dir_all(f.0.join(parent)).unwrap();
     scan::darwin::refresh(&tree, &f.0).unwrap();
     let t = tree.read().unwrap();
-    assert_eq!(t.node(NodeId::ROOT).logical, 10);
+    assert_eq!(t.node(NodeId::ROOT).logical(), 10);
     t.check_invariants().unwrap();
 }
 

@@ -12,6 +12,7 @@ export const ICONS = {
   sweep: 'M4 7h16 M6 7l1 13h10l1-13 M9 7V4h6v3 M9.5 14.5h5',
   copy: 'M8.5 8.5h11v11h-11z M5 15.5H4.5v-11h11V5',
   reveal: 'M14 4h6v6 M20 4l-8.5 8.5 M18 14v6H4V6h6',
+  search: 'M10.5 4a6.5 6.5 0 1 1 0 13a6.5 6.5 0 0 1 0-13z M20 20l-4.8-4.8',
   zoom: 'M10.5 4a6.5 6.5 0 1 1 0 13a6.5 6.5 0 0 1 0-13z M20 20l-4.8-4.8 M10.5 8v5 M8 10.5h5',
   lock: 'M6 11h12v9H6z M9 11V8a3 3 0 0 1 6 0v3',
   undo: 'M9 14 4 9l5-5 M4 9h10.5a5.5 5.5 0 0 1 0 11H11',
@@ -25,7 +26,10 @@ export const ICONS = {
   pane: 'M3.5 5.5h17v13h-17z M14.5 5.5v13',
   dismiss: 'M6 6l12 12 M18 6 6 18',
   more: 'M5.5 12h.01 M12 12h.01 M18.5 12h.01',
+  /** small items: a group's tile, a level's crumb */
+  tiles: 'M4.5 4.5h6v6h-6z M13.5 4.5h6v6h-6z M4.5 13.5h6v6h-6z M13.5 13.5h6v6h-6z',
   download: 'M12 4v11 M7 10.5l5 5 5-5 M5 20h14',
+  edit: 'M15 5.5l3.5 3.5L8.5 19H5v-3.5z M13 7.5l3.5 3.5',
 } as const;
 
 export type IconName = keyof typeof ICONS;

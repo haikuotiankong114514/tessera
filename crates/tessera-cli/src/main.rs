@@ -208,7 +208,7 @@ fn cmd_scan(args: &Args) -> Result<(), String> {
     let root = tree.node(NodeId::ROOT);
 
     let mut top_dirs: Vec<NodeId> = tree.children(NodeId::ROOT).collect();
-    top_dirs.sort_by_key(|&c| std::cmp::Reverse(tree.node(c).size));
+    top_dirs.sort_by_key(|&c| std::cmp::Reverse(tree.node(c).size()));
     top_dirs.truncate(args.top);
     let top_files = largest_files(&tree, args.top);
 
@@ -221,9 +221,13 @@ fn cmd_scan(args: &Args) -> Result<(), String> {
         j.num("dirs", summary.dirs);
         j.num("inaccessible", summary.inaccessible);
         j.num("nodes", tree.len() as u64);
-        j.num("size_on_disk", root.size);
-        j.num("logical_size", root.logical);
+        j.num("size_on_disk", root.size());
+        j.num("logical_size", root.logical());
         j.num("tree_bytes", tmem.total() as u64);
+        j.num("node_bytes", tmem.nodes as u64);
+        j.num("wide_nodes", tmem.wide as u64);
+        j.num("name_bytes", tmem.names as u64);
+        j.num("name_bytes_uncompressed", tmem.names_raw as u64);
         j.num("working_set", mem.working_set);
         j.num("peak_working_set", mem.peak_working_set);
         j.num("private_bytes", mem.private_bytes);
@@ -248,8 +252,8 @@ fn cmd_scan(args: &Args) -> Result<(), String> {
     );
     println!(
         "  total          {} on disk, {} logical",
-        human(root.size),
-        human(root.logical)
+        human(root.size()),
+        human(root.logical())
     );
     if let Some(v) = &summary.volume {
         println!(
@@ -260,10 +264,12 @@ fn cmd_scan(args: &Args) -> Result<(), String> {
         );
     }
     println!(
-        "  tree memory    {} ({} nodes, {} names)",
+        "  tree memory    {} ({} nodes, {} of them wide; {} names; names uncompressed {})",
         human(tmem.total() as u64),
         human(tmem.nodes as u64),
-        human(tmem.names as u64)
+        tmem.wide,
+        human(tmem.names as u64),
+        human(tmem.names_raw as u64)
     );
     println!(
         "  process memory {} working set, {} peak, {} private",
@@ -277,7 +283,7 @@ fn cmd_scan(args: &Args) -> Result<(), String> {
             let n = tree.node(c);
             println!(
                 "  {:>10}  {}{}",
-                human(n.size),
+                human(n.size()),
                 tree.name_lossy(c),
                 if n.is_dir() { "\\" } else { "" }
             );
@@ -286,7 +292,11 @@ fn cmd_scan(args: &Args) -> Result<(), String> {
     if !top_files.is_empty() {
         println!("\nlargest files");
         for f in top_files {
-            println!("  {:>10}  {}", human(tree.node(f).size), tree.path_lossy(f));
+            println!(
+                "  {:>10}  {}",
+                human(tree.node(f).size()),
+                tree.path_lossy(f)
+            );
         }
     }
     Ok(())
@@ -319,10 +329,12 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
     // Idle: keep the tree alive (and, with --watch, live updates running)
     // and do nothing else; any CPU time is overhead.
     let batches = Arc::new(AtomicUsize::new(0));
+    let rescans = Arc::new(AtomicUsize::new(0));
     let watcher = if args.watch {
-        let b = batches.clone();
-        Some(start_watcher(args, &tree, &mut summary, move |_| {
+        let (b, r) = (batches.clone(), rescans.clone());
+        Some(start_watcher(args, &tree, &mut summary, move |rep| {
             b.fetch_add(1, Ordering::Relaxed);
+            r.fetch_add(rep.rescan_needed.len(), Ordering::Relaxed);
         })?)
     } else {
         None
@@ -330,7 +342,29 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
     let backend = watcher.as_ref().map(|w| format!("{:?}", w.backend()));
     let cpu_before = sys::cpu_time();
     let idle_start = Instant::now();
-    std::thread::sleep(Duration::from_secs(args.idle_secs));
+    // Live updates only ever add nodes (deleted ones keep their slot), so a
+    // long idle shows how fast the tree grows: one line per minute on stderr.
+    let idle = Duration::from_secs(args.idle_secs);
+    loop {
+        let left = idle.saturating_sub(idle_start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_secs(60)));
+        if args.idle_secs >= 120 {
+            let t = tree.read().map_err(|_| "tree lock poisoned")?;
+            eprintln!(
+                "idle {:>4} s: {} nodes, {} live, tree {}, private {}, {} batches, {} rescans needed",
+                idle_start.elapsed().as_secs(),
+                t.len(),
+                live_nodes(&t),
+                human(t.memory().total() as u64),
+                human(sys::memory().private_bytes),
+                batches.load(Ordering::Relaxed),
+                rescans.load(Ordering::Relaxed),
+            );
+        }
+    }
     let idle_wall = idle_start.elapsed();
     let idle_cpu = sys::cpu_time().saturating_sub(cpu_before);
     let idle_mem = sys::memory();
@@ -356,11 +390,15 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
     j.num("dirs", summary.dirs);
     j.num("inaccessible", summary.inaccessible);
     j.num("nodes", t.len() as u64);
-    j.num("size_on_disk", t.node(NodeId::ROOT).size);
+    j.num("size_on_disk", t.node(NodeId::ROOT).size());
     if let Some(v) = &summary.volume {
         j.num("volume_used", v.total_bytes.saturating_sub(v.free_bytes));
     }
-    j.num("tree_bytes", t.memory().total() as u64);
+    let tmem = t.memory();
+    j.num("tree_bytes", tmem.total() as u64);
+    j.num("node_bytes", tmem.nodes as u64);
+    j.num("name_bytes", tmem.names as u64);
+    j.num("name_bytes_uncompressed", tmem.names_raw as u64);
     j.num("working_set_after_scan", after_scan.working_set);
     j.num("private_bytes_after_scan", after_scan.private_bytes);
     j.num("peak_working_set", after_scan.peak_working_set);
@@ -369,8 +407,13 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
     j.float("layout_4k_ms", layout.uhd_ms);
     j.num("layout_1080p_bytes", layout.fhd_bytes as u64);
     j.num("working_set_idle", idle_mem.working_set);
+    j.num("private_bytes_idle", idle_mem.private_bytes);
+    j.num("nodes_after_idle", t.len() as u64);
+    j.num("live_nodes_after_idle", live_nodes(&t) as u64);
+    j.num("tree_bytes_after_idle", t.memory().total() as u64);
     j.str("watcher", backend.as_deref().unwrap_or("off"));
     j.num("watch_batches", batches.load(Ordering::Relaxed) as u64);
+    j.num("rescans_needed", rescans.load(Ordering::Relaxed) as u64);
     j.num("idle_secs", idle_wall.as_secs());
     j.float(
         "idle_cpu_percent_of_one_core",
@@ -429,7 +472,7 @@ fn cmd_watch(args: &Args) -> Result<(), String> {
             summary.elapsed.as_secs_f64(),
             summary.files,
             summary.dirs,
-            human(t.node(NodeId::ROOT).size)
+            human(t.node(NodeId::ROOT).size())
         );
     }
     let start = Instant::now();
@@ -437,7 +480,7 @@ fn cmd_watch(args: &Args) -> Result<(), String> {
     let watcher = start_watcher(args, &tree, &mut summary, move |r| {
         let total = shared
             .read()
-            .map(|t| t.node(NodeId::ROOT).size)
+            .map(|t| t.node(NodeId::ROOT).size())
             .unwrap_or(0);
         println!(
             "{:>8.1}s  {} events -> +{} -{} ~{} moved {}{}{}  total {}",
@@ -483,20 +526,31 @@ fn largest_files(tree: &Tree, n: usize) -> Vec<NodeId> {
     for i in 1..tree.len() as u32 {
         let id = NodeId(i);
         let node = tree.node(id);
-        if node.is_dir() || node.size == 0 {
+        if node.is_dir() || node.size() == 0 {
             continue;
         }
         if heap.len() < n {
-            heap.push(std::cmp::Reverse((node.size, id)));
-        } else if heap.peek().is_some_and(|m| m.0.0 < node.size) {
+            heap.push(std::cmp::Reverse((node.size(), id)));
+        } else if heap.peek().is_some_and(|m| m.0.0 < node.size()) {
             heap.pop();
-            heap.push(std::cmp::Reverse((node.size, id)));
+            heap.push(std::cmp::Reverse((node.size(), id)));
         }
     }
     let mut v: Vec<(u64, NodeId)> = heap.into_iter().map(|r| r.0).collect();
     v.retain(|&(_, id)| !tree.is_deleted(id));
     v.sort_by(|a, b| b.cmp(a));
     v.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Nodes reachable from the root without passing a deleted one.
+fn live_nodes(t: &Tree) -> usize {
+    let mut stack = vec![NodeId::ROOT];
+    let mut n = 0;
+    while let Some(d) = stack.pop() {
+        n += 1;
+        stack.extend(t.children(d));
+    }
+    n
 }
 
 fn human(bytes: u64) -> String {
@@ -586,7 +640,7 @@ mod tests {
         let mut t = Tree::new(b"X:\\");
         let mut b = tessera_core::EntryBatch::new();
         for (i, s) in [5u64, 50, 7, 900, 3].iter().enumerate() {
-            b.push_wtf8(format!("f{i}").as_bytes(), *s, *s, Default::default(), 0);
+            b.push_wtf8(format!("f{i}").as_bytes(), *s, *s, Default::default());
         }
         t.add_children(NodeId::ROOT, &b);
         let top: Vec<String> = largest_files(&t, 2)

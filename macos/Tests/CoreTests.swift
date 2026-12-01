@@ -17,7 +17,10 @@ import Foundation
       "tessera-native-tests-" + UUID().uuidString, isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
-    try Data(repeating: 1, count: 16001).write(to: root.appendingPathComponent("file"))
+    let fixture = root.appendingPathComponent("fixture.txt")
+    try Data(repeating: 1, count: 16001).write(to: fixture)
+    let modified = Date(timeIntervalSince1970: 1_700_000_001)
+    try fm.setAttributes([.modificationDate: modified], ofItemAtPath: fixture.path)
     let core = CoreHandle(url: root)
     try wait { (try? decode(ScanStatus.self, ts_status(core.pointer)).done) == true }
     let status = try decode(ScanStatus.self, ts_status(core.pointer))
@@ -25,12 +28,18 @@ import Foundation
     let list = try decode([Entry].self, ts_children(core.pointer, 0, 0, false))
     assert(list.count == 1)
     let file = list[0]
+    let details = try decode(Entry.self, ts_details(core.pointer, file.id))
+    assert(details.modified == 1_700_000_001_000)
+    assert(details.flags & 0xf000 == 0)
     assert(
       String(decoding: unpack(ts_tile_name(core.pointer, file.id)), as: UTF8.self) == file.name)
     assert(unpack(ts_tile_name(core.pointer, UInt32.max)).isEmpty)
     let layout = unpack(ts_layout(core.pointer, 0, 800, 600, false, false))
-    assert(layout.count >= 32)
+    assert(layout.count >= 36)
     assert(Array(layout.prefix(4)) == [84, 83, 82, 76])
+    let headerSize = layout.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 6, as: UInt16.self) }
+    let recordSize = layout.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self) }
+    assert(UInt16(littleEndian: headerSize) >= 36 && UInt32(littleEndian: recordSize) >= 56)
     assert(
       unpack(ts_layout(core.pointer, 0, 800, 600, false, false)).isEmpty,
       "unchanged picture must not cross the WebKit bridge")
@@ -39,6 +48,8 @@ import Foundation
     try Data([2]).write(to: root.appendingPathComponent("replacement"))
     try fm.removeItem(at: file.url)
     try fm.moveItem(at: root.appendingPathComponent("replacement"), to: file.url)
+    let staleDetails = try decode(Entry.self, ts_details(core.pointer, file.id))
+    assert(staleDetails.modified == nil)
     let rejected =
       try JSONSerialization.jsonObject(with: unpack(ts_validate(core.pointer, file.id)))
       as! [String: Any]

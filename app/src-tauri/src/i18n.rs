@@ -140,6 +140,8 @@ pub mod text {
         NO_SCAN: "No scan has been started yet.", "还没有开始扫描";
         NOT_FOUND: "Can't find {}", "找不到 {}";
         NO_ITEM: "This item no longer exists.", "项目不存在";
+        MIXED_FOLDERS: "The Windows menu works only for items in one folder.",
+            "Windows 菜单只能用于同一个文件夹里的项目";
         // non-Windows dev builds only
         #[cfg_attr(windows, allow(dead_code))]
         WINDOWS_ONLY: "Only available on Windows.", "只在 Windows 上可用";
@@ -156,9 +158,9 @@ pub mod text {
         UNSCANNED: "Not scanned yet", "尚未扫描";
         UNSCANNED_HINT: "Used space the scan hasn't reached yet. It shrinks as the scan goes on.",
             "已用空间里还没扫描到的部分，会随扫描缩小";
-        GROUP: "Small items", "小项合并显示";
-        GROUP_HINT: "Items too small to draw, merged into one tile. Zoom into the folder to see them.",
-            "太小、画不下的项目合并成一块；放大上级文件夹可以看到它们";
+        GROUP: "Small items", "小项目";
+        GROUP_HINT: "Items too small to draw, merged into one tile. Double-click it to see them.",
+            "太小、画不下的项目合并成一块；双击它可以放大查看";
 
         // hints in the details card
         HIBERFIL: "To free it, turn off hibernation: run powercfg /h off in an administrator terminal.",
@@ -193,6 +195,9 @@ pub mod text {
         CANCELLED: "Cancelled.", "已取消。";
         SKIPPED: "Skipped.", "已跳过。";
         UNDO_GONE: "This can no longer be undone.", "这次操作已经不能撤销了。";
+
+        // search box
+        BAD_SIZE: "“{}” is not a size or an age. Try >1GB, <500MB or >1y.", "“{}”不是大小或时间，可以写成 >1GB、<500MB 或 >1y";
     }
 }
 

@@ -218,8 +218,7 @@ impl Context<'_> {
         if dir && !flags.intersects(NodeFlags::REPARSE | NodeFlags::CLOUD) {
             dirs.push(batch.len());
         }
-        let minutes = (e.seconds / 60 + 194_074_560).clamp(1, u32::MAX as i64) as u32;
-        batch.push_wtf8(e.name, disk, logical, flags, minutes);
+        batch.push_wtf8_at(e.name, disk, logical, flags, e.modified);
         batch.set_last_identity((e.device, e.inode), e.links);
     }
 
@@ -492,8 +491,16 @@ struct Entry<'a> {
     links: u32,
     disk: u64,
     logical: u64,
-    seconds: i64,
+    modified: u64,
 }
+
+fn modification_filetime(seconds: i64, nanoseconds: i64) -> u64 {
+    const UNIX_EPOCH_FILETIME: i128 = 116_444_736_000_000_000;
+    let ticks =
+        UNIX_EPOCH_FILETIME + i128::from(seconds) * 10_000_000 + i128::from(nanoseconds / 100);
+    u64::try_from(ticks).unwrap_or_default()
+}
+
 fn read<T: Copy>(buf: &[u8], offset: &mut usize) -> io::Result<T> {
     let end = offset
         .checked_add(std::mem::size_of::<T>())
@@ -526,8 +533,9 @@ fn decode(record: &[u8], fd: i32) -> io::Result<Entry<'_>> {
     } else {
         0
     };
-    let mtime = if common & libc::ATTR_CMN_MODTIME != 0 {
-        read::<libc::timespec>(record, &mut p)?.tv_sec
+    let modified = if common & libc::ATTR_CMN_MODTIME != 0 {
+        let mtime = read::<libc::timespec>(record, &mut p)?;
+        modification_filetime(mtime.tv_sec, mtime.tv_nsec)
     } else {
         0
     };
@@ -572,7 +580,7 @@ fn decode(record: &[u8], fd: i32) -> io::Result<Entry<'_>> {
         links,
         disk,
         logical,
-        seconds: mtime,
+        modified,
     })
 }
 
@@ -595,17 +603,19 @@ fn stat_entry<'a>(fd: i32, name: &'a CStr) -> io::Result<Entry<'a>> {
         links: stat.st_nlink as u32,
         disk: (stat.st_blocks.max(0) as u64).saturating_mul(512),
         logical: stat.st_size.max(0) as u64,
-        seconds: stat.st_mtime,
+        modified: modification_filetime(stat.st_mtime, stat.st_mtime_nsec),
     })
 }
 
 /// A shallow directory snapshot used by the FSEvents reconciler. It uses the
 /// exact same bulk decoder as the scanner, and never walks unchanged subtrees.
-fn shallow(path: &Path, scan_root: &Path) -> Result<crate::Tree> {
+fn shallow(path: &Path, scan_root: &Path, age_now: u64) -> Result<crate::Tree> {
     use std::os::unix::fs::MetadataExt;
     let _policy = NoMaterialize::new()?;
     let meta = std::fs::metadata(path)?;
-    let tree = crate::Tree::for_path(path).into_shared();
+    let mut tree = crate::Tree::for_path(path);
+    tree.set_age_now(age_now);
+    let tree = tree.into_shared();
     let progress = ScanProgress::new();
     let mut devices = vec![meta.dev() as i32];
     if scan_root == Path::new("/") {
@@ -648,10 +658,10 @@ fn shallow(path: &Path, scan_root: &Path) -> Result<crate::Tree> {
 pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
     use std::collections::HashMap;
     let _policy = NoMaterialize::new()?;
-    let root = tree
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .path(NodeId::ROOT);
+    let (root, age_now) = {
+        let tree = tree.read().unwrap_or_else(|e| e.into_inner());
+        (tree.path(NodeId::ROOT), tree.age_now())
+    };
     let mut directory = directory.to_path_buf();
     if root == Path::new("/") {
         if let Ok(relative) = directory.strip_prefix("/System/Volumes/Data") {
@@ -691,7 +701,7 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
     let mut link_groups = HashSet::new();
     while let Some((parent, path)) = pending.pop() {
         let actual = canonical_root.join(path.strip_prefix(&root).unwrap_or(Path::new("")));
-        let snapshot = match shallow(&actual, &root) {
+        let snapshot = match shallow(&actual, &root, age_now) {
             Ok(snapshot) => snapshot,
             Err(Error::Io(error))
                 if parent != NodeId::ROOT
@@ -725,7 +735,9 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
         let mut seen = HashSet::new();
         for source in snapshot.children(NodeId::ROOT) {
             let name = snapshot.name(source);
+            let name = name.as_ref();
             let n = snapshot.node(source);
+            let age = snapshot.age(source);
             let identity = snapshot.native_identity(source).unwrap_or((0, 0));
             let named = names
                 .remove(name)
@@ -746,15 +758,12 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
                     t.move_node(id, parent, name);
                     changed = true;
                 }
-                let old = *t.node(id);
-                if !n.is_dir() && (old.size != n.size || old.logical != n.logical) {
-                    t.set_file_size(id, n.size, n.logical);
+                let old = t.node(id);
+                if !n.is_dir() && (old.size() != n.size() || old.logical() != n.logical()) {
+                    t.set_file_size(id, n.size(), n.logical());
                     changed = true;
                 }
-                if old.mtime != n.mtime {
-                    t.set_mtime(id, n.mtime);
-                    changed = true;
-                }
+                changed |= t.set_age(id, age);
                 let flags = if old.flags.contains(NodeFlags::REPARSE) {
                     n.flags | NodeFlags::REPARSE
                 } else {
@@ -766,7 +775,8 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
                 }
                 id
             } else {
-                let id = t.add_child(parent, name, n.size, n.logical, n.flags, n.mtime);
+                let id = t.add_child(parent, name, n.size(), n.logical(), n.flags);
+                t.set_age(id, age);
                 t.identities[id.index()] = identity;
                 if n.is_dir() && !n.flags.intersects(NodeFlags::REPARSE | NodeFlags::CLOUD) {
                     pending.push((id, path.join(OsStr::from_bytes(name))));
@@ -840,8 +850,8 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
                 } else {
                     (0, 0)
                 };
-                let was = *t.node(id);
-                if was.size != disk || was.logical != logical {
+                let was = t.node(id);
+                if was.size() != disk || was.logical() != logical {
                     t.set_file_size(id, disk, logical);
                     changed = true;
                 }

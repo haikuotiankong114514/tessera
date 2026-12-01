@@ -1,20 +1,24 @@
 //! The compact in-memory file tree.
 //!
-//! Every file and directory is one 40-byte [`Node`] in a chunked arena, and
-//! nodes refer to each other by 32-bit [`NodeId`] instead of pointers. Names
-//! live in a separate WTF-8 [`NamePool`]. Nothing is allocated per node, and
-//! the arena grows in fixed chunks, so growing it never copies the existing
-//! nodes and never over-allocates by more than one chunk.
+//! Every file and directory is one 20-byte slot in a chunked arena, and
+//! nodes refer to each other by 32-bit [`NodeId`] instead of pointers.
+//! Directories, and the few files whose sizes do not fit a slot, have a
+//! 16-byte record more in a second arena. Names live in a separate,
+//! compressed [`NamePool`]. Nothing is allocated per node, and the arenas
+//! grow in fixed chunks, so growing them never copies the existing nodes
+//! and never over-allocates by more than one chunk.
 //!
 //! Invariants (checked by [`Tree::check_invariants`] in tests):
 //! * node 0 is the root directory; it has no parent;
 //! * a directory's `size` / `logical` are the sums over its live children;
+//! * every directory is stored wide (it has a record in the second arena);
 //! * deleted nodes stay in their parent's sibling list but are skipped by
 //!   [`Tree::children`]; their descendants are implicitly deleted.
 
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
+pub use crate::names::{Encoder, Name, NamePool};
 use crate::wtf8;
 
 /// Index of a node in the [`Tree`] arena.
@@ -66,6 +70,23 @@ impl NodeFlags {
     pub const COMPRESSED: NodeFlags = NodeFlags(1 << 8);
     /// An NTFS metadata file such as `$MFT` (only seen by the MFT scanner).
     pub const METAFILE: NodeFlags = NodeFlags(1 << 9);
+    /// Not a flag: bits 12..16 hold [`Node::name_cat`]. The tree sets them
+    /// whenever it stores a name and ignores them in flags handed to it.
+    /// (Bits 10 and 11 are the tree's own and always read as 0.)
+    pub const NAME_CAT: NodeFlags = NodeFlags(0xF000);
+
+    /// These flags with [`NodeFlags::NAME_CAT`] set to `code`.
+    #[inline]
+    pub(crate) const fn with_name_cat(self, code: u8) -> NodeFlags {
+        NodeFlags(self.0 & !(Self::NAME_CAT.0 | FORM) | (code as u16 & 0xF) << 12)
+    }
+
+    /// These flags with only [`NodeFlags::NAME_CAT`] replaced (for the
+    /// tree's stored flags, whose own bits stay).
+    #[inline]
+    pub(crate) const fn with_name_cat_only(self, code: u8) -> NodeFlags {
+        NodeFlags(self.0 & !Self::NAME_CAT.0 | (code as u16 & 0xF) << 12)
+    }
 
     #[inline]
     pub const fn contains(self, other: NodeFlags) -> bool {
@@ -130,51 +151,172 @@ impl std::fmt::Debug for NodeFlags {
         if first {
             f.write_str("NONE")?;
         }
+        let cat = self.0 >> 12;
+        if cat != 0 {
+            write!(f, " cat={cat}")?;
+        }
         Ok(())
     }
 }
 
-/// One file or directory: exactly 40 bytes.
+/// One file or directory as the tree stores it: exactly 20 bytes.
+///
+/// A file keeps its logical length in `val` (32 bits) and two bits in
+/// `flags` ([`FORM`]) that say how its size on disk follows from that
+/// length: rounded up to the volume's cluster size (nearly every file),
+/// rounded up to 8 bytes (what NTFS reports for a file small enough to
+/// live in its MFT record), or zero. A directory, a file of 4 GiB or
+/// more and a file whose size on disk is none of these (compressed,
+/// sparse, preallocated) is *wide*: `val` is then the index of a
+/// [`Wide`] record with both sizes in full and the first child.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
+pub(crate) struct Slot {
+    pub(crate) parent: NodeId,
+    pub(crate) next_sibling: NodeId,
+    /// Offset of the name in the [`NamePool`].
+    pub(crate) name_off: u32,
+    /// Length of the name as stored in the [`NamePool`] (compressed, so
+    /// not the length of the name itself).
+    pub(crate) name_len: u16,
+    /// The node's [`NodeFlags`] plus its [`FORM`] bits.
+    pub(crate) flags: NodeFlags,
+    val: u32,
+}
+
+/// The bits of [`Slot::flags`] that say how a node's sizes are stored.
+const FORM: u16 = 0b11 << 10;
+/// Size on disk = logical length rounded up to the cluster size.
+const FORM_CLUSTER: u16 = 0 << 10;
+/// Size on disk = logical length rounded up to 8 bytes.
+const FORM_QUAD: u16 = 1 << 10;
+/// Size on disk = 0.
+const FORM_ZERO: u16 = 2 << 10;
+/// Both sizes (and the first child) are in a [`Wide`] record.
+const FORM_WIDE: u16 = 3 << 10;
+
+impl Slot {
+    #[inline]
+    fn form(&self) -> u16 {
+        self.flags.0 & FORM
+    }
+
+    #[inline]
+    pub(crate) fn is_wide(&self) -> bool {
+        self.form() == FORM_WIDE
+    }
+
+    #[inline]
+    pub(crate) fn is_dir(&self) -> bool {
+        self.flags.contains(NodeFlags::DIR)
+    }
+
+    #[inline]
+    pub(crate) fn is_deleted(&self) -> bool {
+        self.flags.contains(NodeFlags::DELETED)
+    }
+}
+
+/// The sizes and first child of a directory or of a file that does not fit
+/// a [`Slot`]: exactly 16 bytes.
+///
+/// The two sizes are stored in 48 bits each (up to 256 TiB). Size arithmetic
+/// wraps modulo 2^48, so adding and later removing the same amount always
+/// cancels out; a total beyond 256 TiB would read wrong, but no Windows volume
+/// gets there.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub(crate) struct Wide {
+    size_lo: u32,
+    logical_lo: u32,
+    pub(crate) first_child: NodeId,
+    size_hi: u16,
+    logical_hi: u16,
+}
+
+/// The largest size a node holds, plus one.
+pub const SIZE_LIMIT: u64 = 1 << 48;
+const SIZE_MASK: u64 = SIZE_LIMIT - 1;
+
+const _: () = assert!(std::mem::size_of::<Slot>() == 20);
+const _: () = assert!(std::mem::size_of::<Wide>() == 16);
+
+impl Wide {
+    /// A record with the given sizes (taken modulo [`SIZE_LIMIT`]).
+    #[inline]
+    fn new(size: u64, logical: u64, first_child: NodeId) -> Wide {
+        Wide {
+            size_lo: size as u32,
+            logical_lo: logical as u32,
+            first_child,
+            size_hi: (size >> 32) as u16,
+            logical_hi: (logical >> 32) as u16,
+        }
+    }
+
+    #[inline]
+    fn size(&self) -> u64 {
+        (self.size_hi as u64) << 32 | self.size_lo as u64
+    }
+
+    #[inline]
+    fn logical(&self) -> u64 {
+        (self.logical_hi as u64) << 32 | self.logical_lo as u64
+    }
+
+    #[inline]
+    fn set_sizes(&mut self, size: u64, logical: u64) {
+        self.size_lo = size as u32;
+        self.size_hi = (size >> 32) as u16;
+        self.logical_lo = logical as u32;
+        self.logical_hi = (logical >> 32) as u16;
+    }
+
+    /// Adds to both sizes, wrapping modulo [`SIZE_LIMIT`] (so a negative
+    /// delta, `x.wrapping_neg()`, subtracts).
+    #[inline]
+    pub(crate) fn add_sizes(&mut self, dsize: u64, dlogical: u64) {
+        self.set_sizes(
+            self.size().wrapping_add(dsize),
+            self.logical().wrapping_add(dlogical),
+        );
+    }
+}
+
+/// One file or directory, as [`Tree::node`] hands it out (a copy: the tree
+/// stores nodes more compactly, see [`Tree::memory`]).
+#[derive(Clone, Copy, Debug)]
 pub struct Node {
-    /// Size on disk (allocated bytes). For directories, the sum over live children.
-    pub size: u64,
-    /// Logical file length. For directories, the sum over live children.
-    pub logical: u64,
+    size: u64,
+    logical: u64,
     pub parent: NodeId,
     pub first_child: NodeId,
     pub next_sibling: NodeId,
-    /// Offset of the name in the [`NamePool`].
-    pub name_off: u32,
-    /// Length of the name in WTF-8 bytes.
-    pub name_len: u16,
     pub flags: NodeFlags,
-    /// Last write time in whole minutes since 1601-01-01 UTC (a Windows
-    /// FILETIME divided by 60 s); 0 means unknown. See [`mtime_from_filetime`].
-    /// Both scanners get it from data they already read, at no extra I/O.
-    pub mtime: u32,
 }
-
-/// 100-ns FILETIME ticks per minute.
-const TICKS_PER_MINUTE: u64 = 600_000_000;
-/// Minutes between 1601-01-01 and 1970-01-01.
-const UNIX_EPOCH_MINUTES: i64 = 11_644_473_600 / 60;
-
-/// Converts a FILETIME (100-ns ticks since 1601) to [`Node::mtime`].
-#[inline]
-pub fn mtime_from_filetime(ticks: u64) -> u32 {
-    u32::try_from(ticks / TICKS_PER_MINUTE).unwrap_or(u32::MAX)
-}
-
-/// Converts [`Node::mtime`] to Unix time in milliseconds (`None` if unknown).
-pub fn mtime_to_unix_ms(mtime: u32) -> Option<i64> {
-    (mtime != 0).then(|| (mtime as i64 - UNIX_EPOCH_MINUTES) * 60_000)
-}
-
-const _: () = assert!(std::mem::size_of::<Node>() == 40);
 
 impl Node {
+    /// What the node's name says about its category
+    /// ([`category::name_code`](crate::category::name_code)); see
+    /// [`category::of`](crate::category::of) for the category itself.
+    #[inline]
+    pub fn name_cat(&self) -> u8 {
+        (self.flags.0 >> 12) as u8
+    }
+
+    /// Size on disk (allocated bytes). For directories, the sum over live
+    /// children.
+    #[inline]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Logical file length. For directories, the sum over live children.
+    #[inline]
+    pub fn logical(&self) -> u64 {
+        self.logical
+    }
+
     #[inline]
     pub fn is_dir(&self) -> bool {
         self.flags.contains(NodeFlags::DIR)
@@ -193,7 +335,7 @@ pub(crate) struct ChunkedVec<T> {
     len: usize,
 }
 
-const NODE_CHUNK_SHIFT: u32 = 16; // 65,536 nodes (2.5 MiB) per chunk
+const NODE_CHUNK_SHIFT: u32 = 16; // 65,536 nodes (1.25 MiB) per chunk
 const NODE_CHUNK: usize = 1 << NODE_CHUNK_SHIFT;
 const NODE_CHUNK_MASK: usize = NODE_CHUNK - 1;
 
@@ -247,188 +389,17 @@ impl<T> ChunkedVec<T> {
     }
 }
 
-/// All names, concatenated as WTF-8 in 1 MiB chunks. A name never straddles
-/// two chunks; the few bytes left at the end of a full chunk are wasted.
-///
-/// While a scan runs, identical names are stored once (`__init__.py`,
-/// `LICENSE`, `index.js`... repeat hundreds of thousands of times on a
-/// typical system drive). The lookup table for that is only kept during the
-/// scan ([`NamePool::end_dedup`] frees it); names added later are appended.
-pub struct NamePool {
-    chunks: Vec<Vec<u8>>,
-    dedup: Option<Dedup>,
-}
-
-const NAME_CHUNK_SHIFT: u32 = 20; // 1 MiB
-const NAME_CHUNK: usize = 1 << NAME_CHUNK_SHIFT;
-
-/// Open-addressing set of stored names. A slot packs the name's offset
-/// (bits 0..32), its length + 1 (bits 32..48, 0 = empty slot) and 16 more
-/// bits of its hash (bits 48..64) to skip most byte comparisons.
-struct Dedup {
-    slots: Vec<u64>,
-    used: usize,
-}
-
-impl Dedup {
-    fn new() -> Self {
-        Dedup {
-            slots: vec![0; 1 << 16],
-            used: 0,
-        }
-    }
-}
-
-#[inline]
-fn name_hash(b: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = b.len() as u64;
-    let mut words = b.chunks_exact(8);
-    for w in &mut words {
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(K);
-    }
-    let rest = words.remainder();
-    if !rest.is_empty() {
-        let mut buf = [0u8; 8];
-        buf[..rest.len()].copy_from_slice(rest);
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(buf)).wrapping_mul(K);
-    }
-    // Final avalanche so the low bits used for the slot index are well mixed.
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^ (h >> 33)
-}
-
-impl NamePool {
-    /// A pool that appends every name (no de-duplication).
-    pub const fn new() -> Self {
-        NamePool {
-            chunks: Vec::new(),
-            dedup: None,
-        }
-    }
-
-    /// A pool that stores identical names once until [`NamePool::end_dedup`].
-    pub fn with_dedup() -> Self {
-        NamePool {
-            chunks: Vec::new(),
-            dedup: Some(Dedup::new()),
-        }
-    }
-
-    /// Frees the de-duplication table (call when a scan ends). Names that
-    /// are already shared stay shared.
-    pub fn end_dedup(&mut self) {
-        self.dedup = None;
-    }
-
-    /// Stores `name` (or finds an identical stored copy) and returns its offset.
-    ///
-    /// # Panics
-    /// If `name` is longer than `u16::MAX` bytes or the pool exceeds 4 GiB.
-    pub fn push(&mut self, name: &[u8]) -> u32 {
-        assert!(name.len() <= u16::MAX as usize, "name too long");
-        let Some(mut d) = self.dedup.take() else {
-            return self.append(name);
-        };
-        // Names of 65,535 bytes don't fit the packed length; just append.
-        if name.len() >= u16::MAX as usize {
-            self.dedup = Some(d);
-            return self.append(name);
-        }
-        if (d.used + 1) * 4 > d.slots.len() * 3 {
-            self.grow(&mut d);
-        }
-        let h = name_hash(name);
-        let mask = d.slots.len() - 1;
-        let tag = h >> 48;
-        let want = ((name.len() as u64 + 1) << 32) | (tag << 48);
-        let mut i = h as usize & mask;
-        let off = loop {
-            let slot = d.slots[i];
-            if slot == 0 {
-                let off = self.append(name);
-                d.slots[i] = want | off as u64;
-                d.used += 1;
-                break off;
-            }
-            if slot & !0xFFFF_FFFF == want {
-                let off = slot as u32;
-                if self.get(off, name.len() as u16) == name {
-                    break off;
-                }
-            }
-            i = (i + 1) & mask;
-        };
-        self.dedup = Some(d);
-        off
-    }
-
-    /// Doubles the table and re-inserts every stored name.
-    fn grow(&self, d: &mut Dedup) {
-        let mut slots = vec![0u64; d.slots.len() * 2];
-        let mask = slots.len() - 1;
-        for &slot in d.slots.iter().filter(|&&s| s != 0) {
-            let len = ((slot >> 32) & 0xFFFF) as u16 - 1;
-            let h = name_hash(self.get(slot as u32, len));
-            let mut i = h as usize & mask;
-            while slots[i] != 0 {
-                i = (i + 1) & mask;
-            }
-            slots[i] = slot;
-        }
-        d.slots = slots;
-    }
-
-    fn append(&mut self, name: &[u8]) -> u32 {
-        let need_new = match self.chunks.last() {
-            Some(c) => c.len() + name.len() > c.capacity(),
-            None => true,
-        };
-        if need_new {
-            self.chunks
-                .push(Vec::with_capacity(NAME_CHUNK.max(name.len())));
-        }
-        let ci = self.chunks.len() - 1;
-        let chunk = &mut self.chunks[ci];
-        let off = (ci << NAME_CHUNK_SHIFT) + chunk.len();
-        chunk.extend_from_slice(name);
-        u32::try_from(off).expect("name pool exceeds 4 GiB")
-    }
-
-    #[inline]
-    pub fn get(&self, off: u32, len: u16) -> &[u8] {
-        let off = off as usize;
-        let c = &self.chunks[off >> NAME_CHUNK_SHIFT];
-        let start = off & (NAME_CHUNK - 1);
-        &c[start..start + len as usize]
-    }
-
-    /// Heap bytes held, including the de-duplication table while it exists.
-    pub fn heap_bytes(&self) -> usize {
-        self.chunks.iter().map(|c| c.capacity()).sum::<usize>()
-            + self.chunks.capacity() * std::mem::size_of::<Vec<u8>>()
-            + self.dedup.as_ref().map_or(0, |d| d.slots.capacity() * 8)
-    }
-
-    /// Bytes of name data actually stored (excluding unused chunk tails).
-    pub fn stored_bytes(&self) -> usize {
-        self.chunks.iter().map(|c| c.len()).sum()
-    }
-}
-
-impl Default for NamePool {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// A reusable buffer of directory entries, filled by a scanner for one
 /// directory and handed to [`Tree::add_children`] in a single call.
 #[derive(Default)]
 pub struct EntryBatch {
     entries: Vec<BatchEntry>,
     names: Vec<u8>,
+    /// The names encoded ahead of time by [`EntryBatch::encode_names`]:
+    /// the encoder, the encodings back to back, and where each one ends.
+    encoded_by: Option<Encoder>,
+    encoded: Vec<u8>,
+    encoded_ends: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -439,8 +410,9 @@ pub struct BatchEntry {
     pub(crate) links: u32,
     pub size: u64,
     pub logical: u64,
+    /// Last write time as a FILETIME, 0 if not known (see [`crate::age`]).
+    pub modified: u64,
     pub flags: NodeFlags,
-    pub mtime: u32,
     name_start: u32,
     name_len: u16,
 }
@@ -453,6 +425,24 @@ impl EntryBatch {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.names.clear();
+        self.encoded_by = None;
+        self.encoded.clear();
+        self.encoded_ends.clear();
+    }
+
+    /// Encodes all names for the tree's name pool now (outside the tree's
+    /// lock), with the encoder from [`Tree::name_encoder`]. Entries added
+    /// afterwards are encoded when the batch is inserted.
+    pub fn encode_names(&mut self, enc: &Encoder) {
+        self.encoded.clear();
+        self.encoded_ends.clear();
+        for e in &self.entries {
+            let name =
+                &self.names[e.name_start as usize..e.name_start as usize + e.name_len as usize];
+            enc.encode(name, &mut self.encoded);
+            self.encoded_ends.push(self.encoded.len() as u32);
+        }
+        self.encoded_by = Some(enc.clone());
     }
 
     pub fn len(&self) -> usize {
@@ -463,38 +453,44 @@ impl EntryBatch {
         self.entries.is_empty()
     }
 
-    /// Adds an entry whose name is (possibly ill-formed) UTF-16.
-    /// `mtime` is in [`Node::mtime`] units (0 = unknown).
+    /// Adds an entry whose name is (possibly ill-formed) UTF-16, last
+    /// written at `modified` (a FILETIME, 0 if not known).
     pub fn push_utf16(
         &mut self,
         name: &[u16],
         size: u64,
         logical: u64,
         flags: NodeFlags,
-        mtime: u32,
+        modified: u64,
     ) {
         let start = self.names.len();
         wtf8::push_utf16(&mut self.names, name);
-        self.push_raw(start, size, logical, flags, mtime);
+        self.push_raw(start, size, logical, flags, modified);
     }
 
-    /// Adds an entry whose name is already WTF-8 (or UTF-8).
-    pub fn push_wtf8(
+    /// Adds an entry whose name is already WTF-8 (or UTF-8), with no time.
+    pub fn push_wtf8(&mut self, name: &[u8], size: u64, logical: u64, flags: NodeFlags) {
+        self.push_wtf8_at(name, size, logical, flags, 0);
+    }
+
+    /// [`EntryBatch::push_wtf8`], last written at `modified` (a FILETIME).
+    pub fn push_wtf8_at(
         &mut self,
         name: &[u8],
         size: u64,
         logical: u64,
         flags: NodeFlags,
-        mtime: u32,
+        modified: u64,
     ) {
         let start = self.names.len();
         self.names.extend_from_slice(name);
-        self.push_raw(start, size, logical, flags, mtime);
+        self.push_raw(start, size, logical, flags, modified);
     }
 
-    fn push_raw(&mut self, start: usize, size: u64, logical: u64, flags: NodeFlags, mtime: u32) {
+    fn push_raw(&mut self, start: usize, size: u64, logical: u64, flags: NodeFlags, modified: u64) {
         let len = self.names.len() - start;
         let name_len = u16::try_from(len).expect("name too long");
+        let code = crate::category::name_code(&self.names[start..]);
         self.entries.push(BatchEntry {
             #[cfg(target_os = "macos")]
             identity: (0, 0),
@@ -502,8 +498,8 @@ impl EntryBatch {
             links: 1,
             size,
             logical,
-            flags,
-            mtime,
+            modified,
+            flags: flags.with_name_cat(code),
             name_start: start as u32,
             name_len,
         });
@@ -535,13 +531,36 @@ pub struct Tree {
     pub(crate) identities: Vec<(i32, u64)>,
     #[cfg(target_os = "macos")]
     pub(crate) hardlinks: std::collections::HashMap<(i32, u64), Vec<NodeId>>,
-    pub(crate) nodes: ChunkedVec<Node>,
+    pub(crate) nodes: ChunkedVec<Slot>,
+    /// One [`crate::age`] byte per node, by index: when a file was last
+    /// written, as seen at `age_now`. Folders keep [`crate::age::UNKNOWN`]
+    /// (their age comes from their files, see the layout).
+    pub(crate) ages: ChunkedVec<u8>,
+    /// The FILETIME the ages count back from: when the tree was made.
+    age_now: u64,
+    /// The records of the wide nodes, in the order they became wide.
+    pub(crate) wide: ChunkedVec<Wide>,
+    /// The volume's cluster size minus one (see [`Tree::set_cluster_size`]).
+    cluster_mask: u64,
     pub(crate) names: NamePool,
     /// See [`Tree::changed_bytes`].
     pub(crate) changed: u64,
     /// See [`Tree::touched_since`].
     pub(crate) journal: Journal,
+    /// See [`Tree::redated_since`].
+    redated: Redated,
 }
+
+/// The folders of the last [`REDATED_LEN`] files whose age changed after
+/// they had one (a write to an old file); see [`Tree::redated_since`].
+#[derive(Default)]
+struct Redated {
+    ring: Vec<NodeId>,
+    seq: u64,
+}
+
+/// How many re-dated files [`Tree::redated_since`] reaches back to (4 KiB).
+pub const REDATED_LEN: usize = 1024;
 
 /// How many folder changes the journal keeps (16 KiB).
 pub const JOURNAL_LEN: usize = 4096;
@@ -553,14 +572,20 @@ pub(crate) struct Journal {
     ring: Vec<NodeId>,
     /// Entries ever recorded.
     seq: u64,
+    /// The highest position [`Tree::change_seq`] handed out.
+    seen: std::sync::atomic::AtomicU64,
 }
 
 impl Journal {
     #[inline]
     fn record(&mut self, dir: NodeId) {
         const LEN: u64 = JOURNAL_LEN as u64;
-        // a folder filled or grown in steps is one entry
-        if self.seq > 0 && self.ring[((self.seq - 1) % LEN) as usize] == dir {
+        // a folder filled or grown in steps is one entry, unless someone has
+        // read the position since: they would miss the later steps
+        if self.seq > 0
+            && *self.seen.get_mut() < self.seq
+            && self.ring[((self.seq - 1) % LEN) as usize] == dir
+        {
             return;
         }
         let i = (self.seq % LEN) as usize;
@@ -576,11 +601,20 @@ impl Journal {
 /// A tree shared between the scanner threads, the watcher and the UI.
 pub type SharedTree = Arc<RwLock<Tree>>;
 
+/// The cluster size of a default NTFS volume.
+const DEFAULT_CLUSTER: u64 = 4096;
+
 /// Memory used by a [`Tree`], in bytes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TreeMemory {
+    /// The nodes, wide records and age bytes included.
     pub nodes: usize,
+    /// How many nodes have a wide record (every directory, and the files
+    /// whose sizes do not fit a slot).
+    pub wide: usize,
     pub names: usize,
+    /// What the names would take uncompressed (not part of the total).
+    pub names_raw: usize,
 }
 
 impl TreeMemory {
@@ -593,6 +627,19 @@ impl Tree {
     /// Creates a tree with only the root directory. `root_name` is the full
     /// path of the scanned root as WTF-8, e.g. `C:\` or `D:\Games`.
     pub fn new(root_name: &[u8]) -> Tree {
+        let mut names = NamePool::with_dedup();
+        let root = names.push(root_name);
+        Tree::with_names(names, root, DEFAULT_CLUSTER, NodeId::NONE)
+    }
+
+    /// A tree with only the root directory, whose name is already at `root`
+    /// (offset, stored length) in `names`.
+    pub(crate) fn with_names(
+        names: NamePool,
+        root: (u32, u16),
+        cluster: u64,
+        first_child: NodeId,
+    ) -> Tree {
         let mut t = Tree {
             posix_paths: false,
             #[cfg(target_os = "macos")]
@@ -600,23 +647,153 @@ impl Tree {
             #[cfg(target_os = "macos")]
             hardlinks: Default::default(),
             nodes: ChunkedVec::new(),
-            names: NamePool::with_dedup(),
+            ages: ChunkedVec::new(),
+            age_now: crate::age::now_filetime(),
+            wide: ChunkedVec::new(),
+            cluster_mask: DEFAULT_CLUSTER - 1,
+            names,
             changed: 0,
             journal: Journal::default(),
+            redated: Redated::default(),
         };
-        let name_off = t.names.push(root_name);
-        t.nodes.push(Node {
-            size: 0,
-            logical: 0,
-            parent: NodeId::NONE,
-            first_child: NodeId::NONE,
-            next_sibling: NodeId::NONE,
-            name_off,
-            name_len: root_name.len() as u16,
-            flags: NodeFlags::DIR,
-            mtime: 0,
-        });
+        t.set_cluster_size(cluster);
+        t.push_node(
+            0,
+            0,
+            NodeId::NONE,
+            first_child,
+            NodeId::NONE,
+            root,
+            NodeFlags::DIR,
+            crate::age::UNKNOWN,
+        );
         t
+    }
+
+    /// Tells the tree the cluster size (allocation unit) of the scanned
+    /// volume, a power of two. A file whose size on disk is its length
+    /// rounded up to that takes the least room, so scanners call this
+    /// before they add anything; any other file is stored correctly all the
+    /// same, only wider. Ignored (returns false) once the tree has nodes
+    /// below the root, or if `bytes` is not a power of two.
+    pub fn set_cluster_size(&mut self, bytes: u64) -> bool {
+        if self.nodes.len() > 1 || !bytes.is_power_of_two() {
+            return false;
+        }
+        self.cluster_mask = bytes - 1;
+        true
+    }
+
+    /// See [`Tree::set_cluster_size`]; 4,096 unless a scanner said otherwise.
+    pub fn cluster_size(&self) -> u64 {
+        self.cluster_mask + 1
+    }
+
+    /// How a file with these sizes fits a [`Slot`], if it does.
+    #[inline]
+    fn form_for(&self, size: u64, logical: u64) -> Option<u16> {
+        if logical > u64::from(u32::MAX) {
+            None
+        } else if size == (logical + self.cluster_mask) & !self.cluster_mask {
+            Some(FORM_CLUSTER)
+        } else if size == (logical + 7) & !7 {
+            Some(FORM_QUAD)
+        } else if size == 0 {
+            Some(FORM_ZERO)
+        } else {
+            None
+        }
+    }
+
+    /// The flags (with their [`FORM`]) and `val` of a slot for a node with
+    /// these sizes; a wide node's record is added here.
+    #[inline]
+    fn pack(
+        &mut self,
+        size: u64,
+        logical: u64,
+        first_child: NodeId,
+        flags: NodeFlags,
+    ) -> (NodeFlags, u32) {
+        let flags = flags.0 & !FORM;
+        if flags & NodeFlags::DIR.0 == 0 {
+            if let Some(form) = self.form_for(size, logical) {
+                return (NodeFlags(flags | form), logical as u32);
+            }
+        }
+        let at = self.wide.push(Wide::new(size, logical, first_child));
+        (NodeFlags(flags | FORM_WIDE), at as u32)
+    }
+
+    /// Appends a node and returns its index. Links are stored as given;
+    /// `first_child` only counts for a directory.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn push_node(
+        &mut self,
+        size: u64,
+        logical: u64,
+        parent: NodeId,
+        first_child: NodeId,
+        next_sibling: NodeId,
+        name: (u32, u16),
+        flags: NodeFlags,
+        age: u8,
+    ) -> usize {
+        let (flags, val) = self.pack(size, logical, first_child, flags);
+        self.ages.push(age);
+        self.nodes.push(Slot {
+            parent,
+            next_sibling,
+            name_off: name.0,
+            name_len: name.1,
+            flags,
+            val,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn slot(&self, id: NodeId) -> &Slot {
+        self.nodes.get(id.index())
+    }
+
+    #[inline]
+    pub(crate) fn slot_mut(&mut self, id: NodeId) -> &mut Slot {
+        self.nodes.get_mut(id.index())
+    }
+
+    /// The wide record of `id`, made first if the node has none yet.
+    #[inline]
+    pub(crate) fn wide_mut(&mut self, id: NodeId) -> &mut Wide {
+        let s = *self.slot(id);
+        let at = if s.is_wide() {
+            s.val as usize
+        } else {
+            let n = self.node(id);
+            let at = self.wide.push(Wide::new(n.size, n.logical, NodeId::NONE));
+            let s = self.slot_mut(id);
+            s.flags.0 |= FORM_WIDE;
+            s.val = at as u32;
+            at
+        };
+        self.wide.get_mut(at)
+    }
+
+    /// The head of `id`'s sibling list of children, deleted ones included.
+    #[inline]
+    pub(crate) fn first_child(&self, id: NodeId) -> NodeId {
+        let s = self.slot(id);
+        if s.is_wide() {
+            self.wide.get(s.val as usize).first_child
+        } else {
+            NodeId::NONE
+        }
+    }
+
+    /// Points `id` (a directory) at the head of its children.
+    #[inline]
+    pub(crate) fn set_first_child(&mut self, id: NodeId, child: NodeId) {
+        self.wide_mut(id).first_child = child;
     }
 
     /// Creates a tree rooted at a filesystem path.
@@ -638,10 +815,130 @@ impl Tree {
         }
     }
 
+    /// The name pool's encoder once it encodes names; see
+    /// [`EntryBatch::encode_names`].
+    pub fn name_encoder(&self) -> Option<Encoder> {
+        self.names.encoder()
+    }
+
     /// Releases memory only needed while scanning (the name
-    /// de-duplication table). Called by [`crate::scan::scan`] when it ends.
+    /// de-duplication table) and compresses the names again with a table
+    /// trained on the whole tree. Called by [`crate::scan::scan`] when it
+    /// ends.
     pub fn end_scan(&mut self) {
         self.names.end_dedup();
+        self.recompress_names();
+    }
+
+    /// Re-encodes every name with a symbol table trained on names drawn
+    /// evenly from the whole tree. The pool trains its first table on the
+    /// first megabyte of names, which come from a few folders (on Windows,
+    /// mostly the system's) and suit the rest of the drive less well. Also
+    /// drops names that no node uses any more. Skipped for small trees,
+    /// where the first table saw most names anyway, and when a name would
+    /// grow past 65,535 bytes; the old names also stay when they take less
+    /// room than the new ones would.
+    pub fn recompress_names(&mut self) {
+        use rayon::prelude::*;
+
+        if self.names.raw_bytes() < 4 * crate::names::TRAIN_AT {
+            return;
+        }
+        // Node indices sorted by name offset: each distinct name is then
+        // one run, decoded and encoded once however many nodes share it.
+        let mut order: Vec<u64> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| u64::from(n.name_off) << 32 | i as u64)
+            .collect();
+        order.par_sort_unstable();
+        let node_at = |pos: u32| self.nodes.get(order[pos as usize] as u32 as usize);
+        // Where each run starts (an empty name shares its offset with the
+        // next name, so the length counts too).
+        let starts: Vec<u32> = (0..order.len() as u32)
+            .filter(|&p| {
+                p == 0 || {
+                    let (a, b) = (node_at(p - 1), node_at(p));
+                    a.name_off != b.name_off || a.name_len != b.name_len
+                }
+            })
+            .collect();
+        let name_at = |pos: u32| {
+            let n = node_at(pos);
+            self.names.get(n.name_off, n.name_len)
+        };
+
+        // the sample: every few names, about SAMPLE_BYTES of them
+        let every = self
+            .names
+            .raw_bytes()
+            .div_ceil(NamePool::SAMPLE_BYTES)
+            .max(1);
+        let sample: Vec<Vec<u8>> = starts
+            .iter()
+            .step_by(every)
+            .map(|&p| name_at(p).to_vec())
+            .collect();
+        let sample: Vec<&[u8]> = sample.iter().map(|v| &v[..]).collect();
+        let mut pool = NamePool::trained_on(&sample);
+        let enc = pool.encoder().expect("a trained pool encodes");
+
+        // Encode on all threads, a slice of names at a time (the codes back
+        // to back, and each name's encoded and plain length), then append
+        // them in order and note where each one went.
+        let mut placed: Vec<(u32, u16)> = Vec::with_capacity(starts.len());
+        for batch in starts.chunks(1 << 20) {
+            // per slice: the codes back to back; each name's encoded and plain length
+            type Piece = (Vec<u8>, Vec<(u16, u16)>);
+            let pieces: Option<Vec<Piece>> = batch
+                .par_chunks(64 * 1024)
+                .map(|ps| {
+                    // sized to come straight from the OS (and go back to it)
+                    let mut codes = Vec::with_capacity(ps.len() * 24);
+                    let mut lens = Vec::with_capacity(ps.len());
+                    for &p in ps {
+                        let name = name_at(p);
+                        let at = codes.len();
+                        enc.encode(&name, &mut codes);
+                        // A name over 32 KiB (only the root's path can be
+                        // one) may grow past what a stored length holds.
+                        let len = u16::try_from(codes.len() - at).ok()?;
+                        lens.push((len, name.len() as u16));
+                    }
+                    Some((codes, lens))
+                })
+                .collect();
+            // Then the names stay as they are: nothing has changed yet.
+            let Some(pieces) = pieces else {
+                return;
+            };
+            for (codes, lens) in pieces {
+                let mut at = 0;
+                for (len, raw) in lens {
+                    let end = at + len as usize;
+                    placed.push(pool.append_encoded(raw as usize, &codes[at..end]));
+                    at = end;
+                }
+            }
+        }
+
+        // Names alike throughout compress as well with the first table:
+        // keep the pool that is smaller.
+        if pool.stored_bytes() >= self.names.stored_bytes() {
+            return;
+        }
+        // point every node of each run at the new copy
+        for (i, &(off, len)) in placed.iter().enumerate() {
+            let from = starts[i] as usize;
+            let to = starts.get(i + 1).map_or(order.len(), |&p| p as usize);
+            for &k in &order[from..to] {
+                let n = self.nodes.get_mut(k as u32 as usize);
+                n.name_off = off;
+                n.name_len = len;
+            }
+        }
+        self.names = pool;
     }
 
     /// Wraps the tree for sharing between threads.
@@ -673,52 +970,80 @@ impl Tree {
         self.nodes.len() == 0
     }
 
+    /// The node `id`: its sizes, links and flags.
     #[inline]
-    pub fn node(&self, id: NodeId) -> &Node {
-        self.nodes.get(id.index())
-    }
-
-    #[inline]
-    pub(crate) fn node_mut(&mut self, id: NodeId) -> &mut Node {
-        self.nodes.get_mut(id.index())
+    pub fn node(&self, id: NodeId) -> Node {
+        let s = self.slot(id);
+        let (size, logical, first_child) = match s.form() {
+            FORM_WIDE => {
+                let w = self.wide.get(s.val as usize);
+                (w.size(), w.logical(), w.first_child)
+            }
+            form => {
+                let logical = u64::from(s.val);
+                let size = match form {
+                    FORM_CLUSTER => (logical + self.cluster_mask) & !self.cluster_mask,
+                    FORM_QUAD => (logical + 7) & !7,
+                    _ => 0,
+                };
+                (size, logical, NodeId::NONE)
+            }
+        };
+        Node {
+            size,
+            logical,
+            parent: s.parent,
+            first_child,
+            next_sibling: s.next_sibling,
+            flags: NodeFlags(s.flags.0 & !FORM),
+        }
     }
 
     /// The node's own name as WTF-8 (for the root: the scanned path).
     #[inline]
-    pub fn name(&self, id: NodeId) -> &[u8] {
-        let n = self.node(id);
+    pub fn name(&self, id: NodeId) -> Name<'_> {
+        let n = self.slot(id);
         self.names.get(n.name_off, n.name_len)
+    }
+
+    /// Where the node's name is stored (offset and stored length in the
+    /// name pool). Nodes with the same key have the same name; while a scan
+    /// runs, identical names share one key.
+    #[inline]
+    pub(crate) fn name_key(&self, id: NodeId) -> (u32, u16) {
+        let n = self.slot(id);
+        (n.name_off, n.name_len)
     }
 
     /// The node's own name for display.
     pub fn name_lossy(&self, id: NodeId) -> String {
-        wtf8::to_string_lossy(self.name(id))
+        wtf8::to_string_lossy(&self.name(id))
     }
 
     /// Live children (deleted ones skipped), in no particular order.
     pub fn children(&self, id: NodeId) -> Children<'_> {
         Children {
             tree: self,
-            next: self.node(id).first_child,
+            next: self.first_child(id),
         }
     }
 
     /// The ancestors of `id`, starting with its parent and ending at the root.
     pub fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        let mut cur = self.node(id).parent;
+        let mut cur = self.slot(id).parent;
         std::iter::from_fn(move || {
             if cur.is_none() {
                 return None;
             }
             let out = cur;
-            cur = self.node(cur).parent;
+            cur = self.slot(cur).parent;
             Some(out)
         })
     }
 
     /// True if `id` or one of its ancestors is deleted.
     pub fn is_deleted(&self, id: NodeId) -> bool {
-        self.node(id).is_deleted() || self.ancestors(id).any(|a| self.node(a).is_deleted())
+        self.slot(id).is_deleted() || self.ancestors(id).any(|a| self.slot(a).is_deleted())
     }
 
     /// Full path as WTF-8, built by walking up to the root.
@@ -727,7 +1052,7 @@ impl Tree {
         let mut cur = id;
         while !cur.is_none() {
             chain.push(cur);
-            cur = self.node(cur).parent;
+            cur = self.slot(cur).parent;
         }
         let mut out = Vec::with_capacity(128);
         for (i, &n) in chain.iter().rev().enumerate() {
@@ -740,7 +1065,7 @@ impl Tree {
             {
                 out.push(if self.posix_paths { b'/' } else { b'\\' });
             }
-            out.extend_from_slice(self.name(n));
+            out.extend_from_slice(&self.name(n));
         }
         out
     }
@@ -769,19 +1094,20 @@ impl Tree {
         }
     }
 
-    /// Finds a live child by name, case-insensitively (as NTFS does).
+    /// Finds a live child by name. Windows paths use case-insensitive lookup.
     /// Linear in the number of children; meant for incremental updates.
     pub fn find_child(&self, parent: NodeId, name: &[u8]) -> Option<NodeId> {
         self.children(parent).find(|&c| {
+            let child_name = self.name(c);
             if self.posix_paths {
-                self.name(c) == name
+                child_name == name
             } else {
-                wtf8::eq_ignore_case(self.name(c), name)
+                wtf8::eq_ignore_case(&child_name, name)
             }
         })
     }
 
-    /// Resolves a path below the root (components separated by `\` or `/`)
+    /// Resolves a path below the root using the platform's separators
     /// to a live node. `rel` is relative to the root, e.g. `Users\me\a.txt`.
     pub fn lookup_relative(&self, rel: &[u8]) -> Option<NodeId> {
         let mut cur = NodeId::ROOT;
@@ -803,11 +1129,27 @@ impl Tree {
         if n == 0 {
             return start..start;
         }
-        let old_first = self.node(parent).first_child;
+        let old_first = self.first_child(parent);
         let (mut dsize, mut dlogical) = (0u64, 0u64);
+        let encoded = match &batch.encoded_by {
+            Some(enc) if batch.encoded_ends.len() == batch.entries.len() => Some(enc),
+            _ => None,
+        };
         for (i, e) in batch.entries.iter().enumerate() {
             let name = batch.name(e);
-            let name_off = self.names.push(name);
+            let (name_off, name_len) = match encoded {
+                Some(enc) => {
+                    let start = if i == 0 {
+                        0
+                    } else {
+                        batch.encoded_ends[i - 1] as usize
+                    };
+                    let end = batch.encoded_ends[i] as usize;
+                    self.names
+                        .push_encoded(name, &batch.encoded[start..end], enc)
+                }
+                None => self.names.push(name),
+            };
             let id = start + i as u32;
             let next = if id + 1 < start + n {
                 NodeId(id + 1)
@@ -824,22 +1166,24 @@ impl Tree {
                         .push(NodeId(id));
                 }
             }
-            self.nodes.push(Node {
-                size: e.size,
-                logical: e.logical,
+            self.push_node(
+                e.size,
+                e.logical,
                 parent,
-                first_child: NodeId::NONE,
-                next_sibling: next,
-                name_off,
-                name_len: e.name_len,
-                flags: e.flags,
-                mtime: e.mtime,
-            });
+                NodeId::NONE,
+                next,
+                (name_off, name_len),
+                e.flags,
+                if e.flags.contains(NodeFlags::DIR) {
+                    crate::age::UNKNOWN
+                } else {
+                    self.age_of(e.modified)
+                },
+            );
             dsize = dsize.wrapping_add(e.size);
             dlogical = dlogical.wrapping_add(e.logical);
         }
-        let p = self.node_mut(parent);
-        p.first_child = NodeId(start);
+        self.set_first_child(parent, NodeId(start));
         self.add_to_ancestors(parent, dsize, dlogical);
         start..start + n
     }
@@ -852,22 +1196,92 @@ impl Tree {
         size: u64,
         logical: u64,
         flags: NodeFlags,
-        mtime: u32,
     ) -> NodeId {
         let mut b = EntryBatch::new();
-        b.push_wtf8(name, size, logical, flags, mtime);
+        b.push_wtf8(name, size, logical, flags);
         NodeId(self.add_children(parent, &b).start)
     }
 
-    /// Number of live children. Linear in the length of the sibling list
-    /// (the count is not stored, so that each node stays 40 bytes).
-    pub fn child_count(&self, id: NodeId) -> usize {
-        self.children(id).count()
+    /// The [`crate::age`] byte of a node: when a file was last written;
+    /// [`crate::age::UNKNOWN`] for folders and files without a time.
+    #[inline]
+    pub fn age(&self, id: NodeId) -> u8 {
+        *self.ages.get(id.index())
     }
 
-    /// Sets a node's last write time ([`Node::mtime`] units).
-    pub fn set_mtime(&mut self, id: NodeId, mtime: u32) {
-        self.node_mut(id).mtime = mtime;
+    /// Reference time (FILETIME) used to compare ages across Darwin snapshots.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn age_now(&self) -> u64 {
+        self.age_now
+    }
+
+    /// Counts ages back from `now` (a FILETIME) instead of the tree's
+    /// creation, for a builder that worked out age bytes itself.
+    pub(crate) fn set_age_now(&mut self, now: u64) {
+        self.age_now = now;
+    }
+
+    /// The age byte of a FILETIME, as this tree counts ages.
+    pub fn age_of(&self, modified: u64) -> u8 {
+        crate::age::byte_of_filetime(modified, self.age_now)
+    }
+
+    /// Sets when a file was last written (a FILETIME; 0 = not known).
+    /// Returns true if its age byte changed. Folders keep no time.
+    pub fn set_modified(&mut self, id: NodeId, modified: u64) -> bool {
+        self.set_age(id, self.age_of(modified))
+    }
+
+    /// Copies an age already calculated against this tree's reference time.
+    pub(crate) fn set_age(&mut self, id: NodeId, b: u8) -> bool {
+        let s = *self.slot(id);
+        if s.is_dir() || b == crate::age::UNKNOWN {
+            return false;
+        }
+        let a = self.ages.get_mut(id.index());
+        if *a == b {
+            return false;
+        }
+        let had = std::mem::replace(a, b) != crate::age::UNKNOWN;
+        let dir = if s.parent.is_none() { id } else { s.parent };
+        self.touch(dir);
+        if had {
+            // ages count from when the tree was made, so a file is re-dated
+            // about once a session: when an old one is written to
+            let r = &mut self.redated;
+            let i = (r.seq % REDATED_LEN as u64) as usize;
+            if i == r.ring.len() {
+                r.ring.push(dir);
+            } else {
+                r.ring[i] = dir;
+            }
+            r.seq += 1;
+        }
+        true
+    }
+
+    /// How many files have been re-dated (their known age changed) so far.
+    pub fn redated_seq(&self) -> u64 {
+        self.redated.seq
+    }
+
+    /// The folders of the files re-dated since [`Tree::redated_seq`] was
+    /// `seq` (a file that is new to the tree is not re-dated: its bytes
+    /// changed too). `None` when that is more than [`REDATED_LEN`] files
+    /// ago, or `seq` is from another tree.
+    pub fn redated_since(&self, seq: u64) -> Option<impl Iterator<Item = NodeId> + '_> {
+        const LEN: u64 = REDATED_LEN as u64;
+        let r = &self.redated;
+        if seq > r.seq || r.seq - seq > LEN {
+            return None;
+        }
+        Some((seq..r.seq).map(move |i| r.ring[(i % LEN) as usize]))
+    }
+
+    /// Number of live children. Linear in the length of the sibling list
+    /// (the count is not stored, to keep the nodes small).
+    pub fn child_count(&self, id: NodeId) -> usize {
+        self.children(id).count()
     }
 
     /// Adds `dsize` / `dlogical` (wrapping, so negative deltas work) to
@@ -887,13 +1301,12 @@ impl Tree {
         self.changed = self.changed.wrapping_add(moved);
         let mut cur = from;
         while !cur.is_none() {
-            let n = self.node_mut(cur);
-            n.size = n.size.wrapping_add(dsize);
-            n.logical = n.logical.wrapping_add(dlogical);
-            if n.is_deleted() {
+            let s = *self.slot(cur);
+            self.wide_mut(cur).add_sizes(dsize, dlogical);
+            if s.is_deleted() {
                 break;
             }
-            cur = n.parent;
+            cur = s.parent;
         }
     }
 
@@ -916,7 +1329,11 @@ impl Tree {
     /// Position of the change journal; pass it to [`Tree::touched_since`]
     /// later to learn which folders changed in between.
     pub fn change_seq(&self) -> u64 {
-        self.journal.seq
+        let seq = self.journal.seq;
+        self.journal
+            .seen
+            .fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
+        seq
     }
 
     /// The folders whose entries changed (added, removed, resized, renamed,
@@ -937,12 +1354,20 @@ impl Tree {
 
     /// Changes a file's sizes and updates all its ancestors by the difference.
     pub fn set_file_size(&mut self, id: NodeId, size: u64, logical: u64) {
-        let n = self.node_mut(id);
+        let n = self.node(id);
         debug_assert!(!n.is_dir(), "directory sizes are derived from children");
-        let dsize = size.wrapping_sub(n.size);
-        let dlogical = logical.wrapping_sub(n.logical);
-        n.size = size;
-        n.logical = logical;
+        let dsize = size.wrapping_sub(n.size());
+        let dlogical = logical.wrapping_sub(n.logical());
+        let (size, logical) = (size & SIZE_MASK, logical & SIZE_MASK);
+        // a file that was ever wide stays wide: its record is there anyway
+        match self.form_for(size, logical) {
+            Some(form) if !self.slot(id).is_wide() => {
+                let s = self.slot_mut(id);
+                s.flags.0 = s.flags.0 & !FORM | form;
+                s.val = logical as u32;
+            }
+            _ => self.wide_mut(id).set_sizes(size, logical),
+        }
         let (parent, deleted) = (n.parent, n.is_deleted());
         if !deleted {
             self.add_to_ancestors(parent, dsize, dlogical);
@@ -952,15 +1377,19 @@ impl Tree {
     /// Replaces a node's flags (sizes and links are untouched).
     pub fn set_flags(&mut self, id: NodeId, flags: NodeFlags) {
         // a file's flags decide its category (NTFS metafiles)
-        let parent = self.node(id).parent;
-        self.touch(if parent.is_none() { id } else { parent });
-        let deleted = self.node(id).flags.contains(NodeFlags::DELETED);
-        let mut f = flags;
+        let old = *self.slot(id);
+        self.touch(if old.parent.is_none() { id } else { old.parent });
+        let mut f = flags.with_name_cat((old.flags.0 >> 12) as u8);
         f.remove(NodeFlags::DELETED);
-        if deleted {
+        if old.is_deleted() {
             f.insert(NodeFlags::DELETED);
         }
-        self.node_mut(id).flags = f;
+        f.0 |= old.form();
+        self.slot_mut(id).flags = f;
+        if f.contains(NodeFlags::DIR) {
+            // a directory keeps its sums and children in a wide record
+            self.wide_mut(id);
+        }
     }
 
     /// Marks a node deleted and removes its bytes from all ancestors.
@@ -970,9 +1399,9 @@ impl Tree {
         if id == NodeId::ROOT || self.is_deleted(id) {
             return false;
         }
-        let n = self.node_mut(id);
-        n.flags.insert(NodeFlags::DELETED);
-        let (size, logical, parent) = (n.size, n.logical, n.parent);
+        self.slot_mut(id).flags.insert(NodeFlags::DELETED);
+        let n = self.node(id);
+        let (size, logical, parent) = (n.size(), n.logical(), n.parent);
         self.add_to_ancestors(parent, size.wrapping_neg(), logical.wrapping_neg());
         true
     }
@@ -1005,8 +1434,13 @@ impl Tree {
     /// Heap memory held by the tree.
     pub fn memory(&self) -> TreeMemory {
         TreeMemory {
-            nodes: self.nodes.heap_bytes() + self.native_index_bytes(),
+            nodes: self.nodes.heap_bytes()
+                + self.wide.heap_bytes()
+                + self.ages.heap_bytes()
+                + self.native_index_bytes(),
+            wide: self.wide.len(),
             names: self.names.heap_bytes(),
+            names_raw: self.names.raw_bytes(),
         }
     }
 
@@ -1017,7 +1451,18 @@ impl Tree {
         let mut size = vec![0u64; n];
         let mut logical = vec![0u64; n];
         let mut count = vec![0u32; n];
-        for (i, node) in self.nodes.iter().enumerate() {
+        let mut wide = 0;
+        for i in 0..n {
+            let node = self.node(NodeId(i as u32));
+            let slot = self.nodes.get(i);
+            if slot.is_wide() {
+                wide += 1;
+                if slot.val as usize >= self.wide.len() {
+                    return Err(format!("node {i} has bad wide record {}", slot.val));
+                }
+            } else if node.is_dir() {
+                return Err(format!("dir {i} has no wide record"));
+            }
             if i == 0 {
                 if !node.parent.is_none() {
                     return Err("root has a parent".into());
@@ -1032,13 +1477,20 @@ impl Tree {
                 return Err(format!("node {i} has a non-directory parent {p}"));
             }
             if !node.is_deleted() {
-                size[p] = size[p].wrapping_add(node.size);
-                logical[p] = logical[p].wrapping_add(node.logical);
+                size[p] = size[p].wrapping_add(node.size()) & SIZE_MASK;
+                logical[p] = logical[p].wrapping_add(node.logical()) & SIZE_MASK;
                 count[p] += 1;
             }
         }
-        for (i, node) in self.nodes.iter().enumerate() {
+        if wide != self.wide.len() {
+            return Err(format!(
+                "{wide} wide nodes but {} wide records",
+                self.wide.len()
+            ));
+        }
+        for i in 0..n {
             let id = NodeId(i as u32);
+            let node = self.node(id);
             let listed = self.children(id).count() as u32;
             if listed != count[i] {
                 return Err(format!(
@@ -1048,12 +1500,12 @@ impl Tree {
                     count[i]
                 ));
             }
-            if node.is_dir() && (node.size != size[i] || node.logical != logical[i]) {
+            if node.is_dir() && (node.size() != size[i] || node.logical() != logical[i]) {
                 return Err(format!(
                     "dir {i} ({}) has size {}/{} but children sum to {}/{}",
                     self.path_lossy(id),
-                    node.size,
-                    node.logical,
+                    node.size(),
+                    node.logical(),
                     size[i],
                     logical[i]
                 ));
@@ -1076,7 +1528,7 @@ impl Iterator for Children<'_> {
     fn next(&mut self) -> Option<NodeId> {
         while !self.next.is_none() {
             let id = self.next;
-            let n = self.tree.node(id);
+            let n = self.tree.slot(id);
             self.next = n.next_sibling;
             if !n.is_deleted() {
                 return Some(id);
@@ -1093,15 +1545,14 @@ mod tests {
     fn sample() -> Tree {
         let mut t = Tree::new(b"C:\\");
         let mut b = EntryBatch::new();
-        b.push_wtf8(b"Users", 0, 0, NodeFlags::DIR, 0);
+        b.push_wtf8(b"Users", 0, 0, NodeFlags::DIR);
         b.push_wtf8(
             b"pagefile.sys",
             4096 * 100,
             409_000,
             NodeFlags::HIDDEN | NodeFlags::SYSTEM,
-            mtime_from_filetime(133_000_000_000_000_000),
         );
-        b.push_wtf8(b"Windows", 0, 0, NodeFlags::DIR, 0);
+        b.push_wtf8(b"Windows", 0, 0, NodeFlags::DIR);
         let r = t.add_children(NodeId::ROOT, &b);
         assert_eq!(r, 1..4);
         b.clear();
@@ -1112,37 +1563,135 @@ mod tests {
             NodeFlags::NONE,
             0,
         );
-        b.push_wtf8(b"notes.txt", 4096, 12, NodeFlags::NONE, 0);
+        b.push_wtf8(b"notes.txt", 4096, 12, NodeFlags::NONE);
         t.add_children(NodeId(1), &b);
         t
     }
 
     #[test]
-    fn node_is_40_bytes() {
-        assert_eq!(std::mem::size_of::<Node>(), 40);
+    fn a_node_takes_20_bytes_and_a_wide_one_16_more() {
+        assert_eq!(std::mem::size_of::<Slot>(), 20);
+        assert_eq!(std::mem::size_of::<Wide>(), 16);
     }
 
     #[test]
-    fn mtime_round_trip() {
-        // 2024-01-01T00:00:00Z = 1_704_067_200 s after the Unix epoch.
-        let ft = (1_704_067_200u64 + 11_644_473_600) * 10_000_000 + 59 * 10_000_000;
-        let m = mtime_from_filetime(ft);
-        assert_eq!(mtime_to_unix_ms(m), Some(1_704_067_200_000));
-        assert_eq!(mtime_to_unix_ms(0), None);
-        let t = sample();
-        let pf = t.lookup_relative(b"pagefile.sys").unwrap();
-        assert_eq!(
-            t.node(pf).mtime,
-            mtime_from_filetime(133_000_000_000_000_000)
-        );
+    fn sizes_use_48_bits_and_wrap_consistently() {
+        let mut t = Tree::new(b"X:\\");
+        let d = t.add_child(NodeId::ROOT, b"d", 0, 0, NodeFlags::DIR);
+        let big = SIZE_LIMIT - 4096;
+        let f = t.add_child(d, b"big", big, big - 1, NodeFlags::NONE);
+        assert_eq!(t.node(f).size(), big);
+        assert_eq!(t.node(f).logical(), big - 1);
+        assert_eq!(t.node(NodeId::ROOT).size(), big);
+        let g = t.add_child(d, b"small", 4096 * 3, 100, NodeFlags::NONE);
+        // past 256 TiB the total wraps, but removing the file again cancels
+        assert_eq!(t.node(d).size(), 4096 * 2);
+        t.check_invariants().unwrap();
+        t.mark_deleted(g);
+        assert_eq!(t.node(d).size(), big);
+        assert_eq!(t.node(NodeId::ROOT).logical(), big - 1);
+        t.set_file_size(f, 1 << 40, 5);
+        assert_eq!(t.node(NodeId::ROOT).size(), 1 << 40);
+        assert_eq!(t.node(NodeId::ROOT).logical(), 5);
+        t.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn every_pair_of_sizes_reads_back_and_only_odd_ones_are_wide() {
+        const G: u64 = 1 << 30;
+        // (size on disk, logical, wide?) on a volume with 4 KiB clusters
+        let cases = [
+            (0, 0, false),
+            (4096, 1, false),
+            (4096, 4096, false),
+            (8192, 4097, false),
+            (4 * G, 4 * G - 1, false),
+            // resident in the MFT record, as a directory listing reports it
+            (24, 17, false),
+            (16, 16, false),
+            // resident as the MFT scan counts it; cloud placeholders
+            (0, 700, false),
+            (0, 5 * G, true),
+            // compressed, sparse, preallocated
+            (8192, 100_000, true),
+            (65_536, 10, true),
+            (4096, 0, true),
+            // 4 GiB and more
+            (4 * G, 4 * G, true),
+            (300 * G, 300 * G - 5, true),
+        ];
+        let mut t = Tree::new(b"X:\\");
+        let mut b = EntryBatch::new();
+        for (i, &(size, logical, _)) in cases.iter().enumerate() {
+            b.push_wtf8(format!("f{i}").as_bytes(), size, logical, NodeFlags::HIDDEN);
+        }
+        b.push_wtf8(b"dir", 0, 0, NodeFlags::DIR);
+        let ids = t.add_children(NodeId::ROOT, &b);
+        let dir = NodeId(ids.end - 1);
+        for (i, &(size, logical, wide)) in cases.iter().enumerate() {
+            let id = NodeId(ids.start + i as u32);
+            let n = t.node(id);
+            assert_eq!((n.size(), n.logical()), (size, logical), "case {i}");
+            assert_eq!(t.slot(id).is_wide(), wide, "case {i}");
+            assert_eq!(n.flags, NodeFlags::HIDDEN, "case {i}");
+            assert!(n.first_child.is_none());
+        }
+        let wide = cases.iter().filter(|c| c.2).count();
+        // the root and `dir` are wide too
+        assert_eq!(t.memory().wide, wide + 2);
+        t.check_invariants().unwrap();
+
+        // every case to every other one and back, below `dir` too
+        let f = t.add_child(dir, b"f", 0, 0, NodeFlags::NONE);
+        for &(s0, l0, _) in &cases {
+            for &(s1, l1, _) in &cases {
+                t.set_file_size(f, s0, l0);
+                t.set_file_size(f, s1, l1);
+                let n = t.node(f);
+                assert_eq!((n.size(), n.logical()), (s1, l1));
+                assert_eq!(t.node(dir).size(), s1);
+                assert_eq!(t.node(dir).logical(), l1);
+            }
+        }
+        t.check_invariants().unwrap();
+        // a file that was wide once keeps its one record
+        assert_eq!(t.memory().wide, wide + 3);
+        // flags leave the sizes alone, and a file turned folder is wide
+        let g = NodeId(ids.start + 5);
+        t.set_flags(g, NodeFlags::SYSTEM);
+        assert_eq!((t.node(g).size(), t.node(g).logical()), (24, 17));
+        assert_eq!(t.node(g).flags, NodeFlags::SYSTEM);
+        let e = NodeId(ids.start);
+        t.set_flags(e, NodeFlags::DIR);
+        t.add_child(e, b"inside", 4096, 10, NodeFlags::NONE);
+        assert_eq!(t.node(e).size(), 4096);
+        assert_eq!(t.child_count(e), 1);
+        t.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn the_cluster_size_is_set_before_anything_is_added() {
+        let mut t = Tree::new(b"E:\\");
+        assert_eq!(t.cluster_size(), 4096);
+        assert!(!t.set_cluster_size(3000));
+        assert!(t.set_cluster_size(128 << 10));
+        let a = t.add_child(NodeId::ROOT, b"a", 128 << 10, 5, NodeFlags::NONE);
+        let b = t.add_child(NodeId::ROOT, b"b", 4096, 5, NodeFlags::NONE);
+        assert!(!t.slot(a).is_wide());
+        assert!(t.slot(b).is_wide());
+        assert_eq!(t.node(a).size(), 128 << 10);
+        assert_eq!(t.node(b).size(), 4096);
+        assert!(!t.set_cluster_size(4096));
+        assert_eq!(t.node(a).size(), 128 << 10);
+        t.check_invariants().unwrap();
     }
 
     #[test]
     fn sizes_propagate_to_ancestors() {
         let t = sample();
-        assert_eq!(t.node(NodeId::ROOT).size, 409_600 + 8192 + 4096);
-        assert_eq!(t.node(NodeId::ROOT).logical, 409_000 + 8000 + 12);
-        assert_eq!(t.node(NodeId(1)).size, 8192 + 4096);
+        assert_eq!(t.node(NodeId::ROOT).size(), 409_600 + 8192 + 4096);
+        assert_eq!(t.node(NodeId::ROOT).logical(), 409_000 + 8000 + 12);
+        assert_eq!(t.node(NodeId(1)).size(), 8192 + 4096);
         assert_eq!(t.child_count(NodeId::ROOT), 3);
         t.check_invariants().unwrap();
     }
@@ -1163,7 +1712,7 @@ mod tests {
         let mut t = sample();
         let notes = t.lookup_relative(b"Users\\notes.txt").unwrap();
         t.set_file_size(notes, 8192, 5000);
-        assert_eq!(t.node(NodeId(1)).size, 8192 + 8192);
+        assert_eq!(t.node(NodeId(1)).size(), 8192 + 8192);
         t.check_invariants().unwrap();
 
         assert!(t.mark_deleted(NodeId(1)));
@@ -1172,7 +1721,7 @@ mod tests {
             !t.mark_deleted(notes),
             "descendant of a deleted node is already deleted"
         );
-        assert_eq!(t.node(NodeId::ROOT).size, 409_600);
+        assert_eq!(t.node(NodeId::ROOT).size(), 409_600);
         assert_eq!(t.child_count(NodeId::ROOT), 2);
         assert_eq!(t.children(NodeId::ROOT).count(), 2);
         assert!(t.is_deleted(notes));
@@ -1197,7 +1746,7 @@ mod tests {
         t.set_file_size(notes, 4096, 12);
         assert_eq!(t.changed_bytes(), before, "no change, nothing counted");
         let w = t.lookup_relative(b"Windows").unwrap();
-        t.add_child(w, b"new.log", 4096, 100, NodeFlags::NONE, 7);
+        t.add_child(w, b"new.log", 4096, 100, NodeFlags::NONE);
         assert_eq!(t.changed_bytes() - before, 4096);
         let before = t.changed_bytes();
         assert!(t.mark_deleted(NodeId(1)));
@@ -1213,7 +1762,7 @@ mod tests {
         let seq = t.change_seq();
         assert_eq!(t.touched_since(seq).unwrap().count(), 0);
         // an empty file moves no bytes but is a change
-        t.add_child(w, b"empty.log", 0, 0, NodeFlags::NONE, 0);
+        t.add_child(w, b"empty.log", 0, 0, NodeFlags::NONE);
         // the same folder twice in a row is one entry
         t.set_file_size(notes, 8192, 5000);
         t.set_file_size(notes, 4096, 12);
@@ -1221,11 +1770,21 @@ mod tests {
         assert!(t.mark_deleted(w));
         let got: Vec<NodeId> = t.touched_since(seq).unwrap().collect();
         assert_eq!(got, [w, users, NodeId::ROOT]);
+        // ... unless someone read the position in between
+        let seq = t.change_seq();
+        t.set_file_size(notes, 8192, 5000);
+        let seq2 = t.change_seq();
+        t.set_file_size(notes, 4096, 12);
+        assert_eq!(
+            t.touched_since(seq).unwrap().collect::<Vec<_>>(),
+            [users, users]
+        );
+        assert_eq!(t.touched_since(seq2).unwrap().collect::<Vec<_>>(), [users]);
         // older positions fall out of the ring
         let seq = t.change_seq();
         for i in 0..=JOURNAL_LEN {
             let parent = if i % 2 == 0 { users } else { NodeId::ROOT };
-            t.add_child(parent, format!("f{i}").as_bytes(), 1, 1, NodeFlags::NONE, 0);
+            t.add_child(parent, format!("f{i}").as_bytes(), 1, 1, NodeFlags::NONE);
         }
         assert!(t.touched_since(seq).is_none());
         assert!(t.touched_since(seq + 1).is_some());
@@ -1236,10 +1795,10 @@ mod tests {
     fn add_child_after_batch() {
         let mut t = sample();
         let w = t.lookup_relative(b"Windows").unwrap();
-        let f = t.add_child(w, b"new.log", 4096, 100, NodeFlags::NONE, 7);
+        let f = t.add_child(w, b"new.log", 4096, 100, NodeFlags::NONE);
         assert_eq!(t.path_lossy(f), "C:\\Windows\\new.log");
         let users = t.lookup_relative(b"Users").unwrap();
-        let g = t.add_child(users, b"later.bin", 4096, 4096, NodeFlags::NONE, 0);
+        let g = t.add_child(users, b"later.bin", 4096, 4096, NodeFlags::NONE);
         assert_eq!(t.children(users).count(), 3);
         assert_eq!(t.children(users).next(), Some(g));
         t.check_invariants().unwrap();
@@ -1252,60 +1811,164 @@ mod tests {
         for i in 0..200_000u32 {
             b.push_wtf8(
                 format!("file-{i:06}.dat").as_bytes(),
-                4096,
+                u64::from(i).next_multiple_of(4096),
                 i as u64,
                 NodeFlags::NONE,
-                0,
             );
         }
         t.add_children(NodeId::ROOT, &b);
         assert_eq!(t.len(), 200_001);
-        assert_eq!(t.node(NodeId::ROOT).size, 4096 * 200_000);
+        let on_disk: u64 = (0..200_000u64).map(|i| i.next_multiple_of(4096)).sum();
+        assert_eq!(t.node(NodeId::ROOT).size(), on_disk);
+        assert_eq!(t.node(NodeId(150_001)).size(), 151_552);
+        assert_eq!(t.node(NodeId(150_001)).logical(), 150_000);
         assert_eq!(t.name(NodeId(150_001)), b"file-150000.dat");
         assert_eq!(t.children(NodeId::ROOT).count(), 200_000);
         t.check_invariants().unwrap();
         let m = t.memory();
-        // 200k nodes need 4 chunks of 65,536 nodes.
+        // 200k nodes need 4 chunks of 65,536 nodes (and an age byte
+        // each); the root is wide.
+        assert_eq!(m.wide, 1);
         assert!(
-            m.nodes >= 200_001 * 40 && m.nodes < 5 * 65_536 * 40,
+            m.nodes >= 200_001 * 21 && m.nodes < 5 * 65_536 * 21,
             "{m:?}"
         );
     }
 
     #[test]
-    fn name_pool_dedups_while_scanning() {
-        let mut p = NamePool::with_dedup();
-        let a = p.push(b"__init__.py");
-        let b = p.push(b"LICENSE");
-        assert_eq!(p.push(b"__init__.py"), a);
-        assert_ne!(p.push(b"license"), b, "names are case sensitive here");
-        assert_eq!(p.push(b""), p.push(b""));
-        // Enough distinct names to force several table growths.
-        let offs: Vec<u32> = (0..200_000)
-            .map(|i| p.push(format!("f{i}.txt").as_bytes()))
-            .collect();
-        for (i, &o) in offs.iter().enumerate().step_by(997) {
-            let n = format!("f{i}.txt");
-            assert_eq!(p.push(n.as_bytes()), o);
-            assert_eq!(p.get(o, n.len() as u16), n.as_bytes());
+    fn names_compress_better_after_the_scan() {
+        // The first names (all alike) are what the scan-time table learns;
+        // most of the tree looks different.
+        let mut t = Tree::new(b"C:\\");
+        let mut b = EntryBatch::new();
+        for i in 0..20_000u32 {
+            let name =
+                format!("amd64_microsoft-windows-part{i}_31bf3856ad364e35_10.0.22621.{i}_none");
+            b.push_wtf8(name.as_bytes(), 4096, 1, NodeFlags::NONE);
         }
-        let stored = p.stored_bytes();
-        p.end_dedup();
-        assert_ne!(p.push(b"LICENSE"), b, "after the scan, names are appended");
-        assert_eq!(p.stored_bytes(), stored + 7);
+        b.push_wtf8(b"dir", 0, 0, NodeFlags::DIR);
+        t.add_children(NodeId::ROOT, &b);
+        let dir = NodeId(t.len() as u32 - 1);
+        for i in 0..400_000u32 {
+            b.clear();
+            let name = match i % 4 {
+                0 => format!("照片 {i}.jpg"),
+                1 => format!("IMG_{:05}.JPG", i % 40_000),
+                2 => format!("{:016x}", u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                _ => format!("node_modules-{}-index.js", i % 300),
+            };
+            b.push_wtf8(name.as_bytes(), 4096, 1, NodeFlags::NONE);
+            t.add_children(dir, &b);
+        }
+        let names: Vec<Vec<u8>> = (0..t.len() as u32)
+            .map(|i| t.name(NodeId(i)).to_vec())
+            .collect();
+        let before = (t.names.raw_bytes(), t.names.stored_bytes());
+        assert!(before.0 > 4 * crate::names::TRAIN_AT, "{before:?}");
+        t.end_scan();
+        let after = (t.names.raw_bytes(), t.names.stored_bytes());
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(t.name(NodeId(i as u32)), &name[..], "node {i}");
+        }
+        // duplicates stay shared
+        assert!(after.0 <= before.0, "{before:?} {after:?}");
+        assert!(
+            (after.1 as f64) < before.1 as f64 * 0.85,
+            "{before:?} {after:?}"
+        );
+        eprintln!("raw, stored before {before:?} after {after:?}");
+        assert_eq!(
+            t.lookup_relative(b"dir\\IMG_00001.JPG")
+                .map(|id| t.name(id).to_vec()),
+            Some(b"IMG_00001.JPG".to_vec())
+        );
+        t.check_invariants().unwrap();
+        // later names use the new table
+        b.clear();
+        b.push_wtf8(b"new name.txt", 1, 1, NodeFlags::NONE);
+        let r = t.add_children(dir, &b);
+        assert_eq!(t.name(NodeId(r.start)), b"new name.txt");
     }
 
     #[test]
-    fn name_pool_does_not_straddle_chunks() {
-        let mut p = NamePool::new();
-        let long = vec![b'x'; 60_000];
-        let mut offs = Vec::new();
-        for _ in 0..40 {
-            offs.push(p.push(&long));
+    fn names_never_take_more_room_after_the_scan() {
+        // Names alike from first to last (hashes, GUIDs, words in any
+        // order): the first table suits them as well as any.
+        let mut t = Tree::new(b"C:\\");
+        let mut b = EntryBatch::new();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let words = [
+            "Microsoft",
+            "Windows",
+            "amd64",
+            "System32",
+            "node_modules",
+            "照片",
+        ];
+        let exts = [".dll", ".exe", ".js", ".json", ".png", ".mui", ""];
+        for _ in 0..400_000 {
+            let r = rnd();
+            let w = |k: u32| words[(r >> k) as usize % words.len()];
+            let e = exts[(r >> 40) as usize % exts.len()];
+            let name = match r % 4 {
+                0 => format!("{}_{}_{:016x}{e}", w(8), w(16), rnd()),
+                1 => format!(
+                    "{{{:08X}-{:04X}-{:012X}}}",
+                    rnd() as u32,
+                    rnd() as u16,
+                    rnd() >> 16
+                ),
+                2 => format!("{}{}{e}", w(8), (r >> 20) % 500),
+                _ => format!("{:x}{e}", rnd()),
+            };
+            b.push_wtf8(name.as_bytes(), 1, 1, NodeFlags::NONE);
         }
-        for &o in &offs {
-            assert_eq!(p.get(o, 60_000).len(), 60_000);
+        t.add_children(NodeId::ROOT, &b);
+        let names: Vec<Vec<u8>> = (0..t.len() as u32)
+            .map(|i| t.name(NodeId(i)).to_vec())
+            .collect();
+        let stored = t.names.stored_bytes();
+        assert!(t.names.raw_bytes() > 4 * crate::names::TRAIN_AT);
+        t.end_scan();
+        assert!(t.names.stored_bytes() <= stored);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(t.name(NodeId(i as u32)), &name[..], "node {i}");
         }
-        assert!(p.heap_bytes() >= 40 * 60_000);
+    }
+
+    #[test]
+    fn names_stay_when_one_would_grow_too_long() {
+        // A root path near 64 KiB of bytes no table can cover: most of
+        // them take two bytes encoded.
+        let mut x = 1u64;
+        let root: Vec<u8> = (0..65_000)
+            .map(|_| {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (x >> 56) as u8
+            })
+            .collect();
+        let mut t = Tree::new(&root);
+        let mut b = EntryBatch::new();
+        for i in 0..250_000u32 {
+            let name = format!("file number {i} of the tree.txt");
+            b.push_wtf8(name.as_bytes(), 1, 1, NodeFlags::NONE);
+        }
+        t.add_children(NodeId::ROOT, &b);
+        assert!(t.names.raw_bytes() > 4 * crate::names::TRAIN_AT);
+        let stored = t.names.stored_bytes();
+        t.end_scan();
+        assert_eq!(t.name(NodeId::ROOT), &root[..]);
+        assert_eq!(t.name(NodeId(1)), b"file number 0 of the tree.txt");
+        assert_eq!(
+            t.name(NodeId(250_000)),
+            b"file number 249999 of the tree.txt"
+        );
+        assert_eq!(t.names.stored_bytes(), stored);
     }
 }

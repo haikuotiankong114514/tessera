@@ -25,7 +25,18 @@ export const en = {
   close: 'Close',
   items: { one: '{n} item', other: '{n} items' },
   files: { one: '{n} file', other: '{n} files' },
+  'age.days': { one: '{n} day', other: '{n} days' },
+  'age.weeks': { one: '{n} week', other: '{n} weeks' },
+  'age.months': { one: '{n} month', other: '{n} months' },
+  'age.years': { one: '{n} year', other: '{n} years' },
+  'age.within': 'Within {d}',
+  'age.between': '{a} – {b}',
+  'age.over': 'Older than {d}',
+  'age.unknown': 'Date not known',
   folders: { one: '{n} folder', other: '{n} folders' },
+  smallFiles: { one: '{n} small file', other: '{n} small files' },
+  smallFolders: { one: '{n} small folder', other: '{n} small folders' },
+  // files and folders together
   smallItems: { one: '{n} small item', other: '{n} small items' },
   selected: '{n} selected · {size}',
   shareParent: '{pct} of parent',
@@ -51,9 +62,11 @@ export const en = {
 
   /* what a tile is (tooltip, details card) */
   'kind.folderMostly': 'Folder · mostly {cat}',
-  'kind.group': 'Small items, grouped',
-  'kind.groupShort': 'Small items',
+  'kind.group': 'Grouped',
+  'kind.groupShort': 'Grouped',
   'kind.currentFolder': 'Current folder',
+  'kind.levelIn': 'In {folder}',
+  'kind.notToScale': 'not to scale',
 
   /* why something can't be deleted (from the layout flags) */
   'lock.inUse': "Windows is using this file, so it can't be deleted",
@@ -63,6 +76,9 @@ export const en = {
 
   /* start */
   'app.startFailed': "Tessera couldn't start",
+  'caption.min': 'Minimize',
+  'caption.max': 'Maximize',
+  'caption.restore': 'Restore Down',
   'picker.title': 'Choose a drive to scan',
   'picker.sub': 'The map grows while the scan runs, so you can start exploring before it finishes.',
   'picker.space': '{free} free of {capacity} · {fs}',
@@ -77,6 +93,7 @@ export const en = {
   'cmd.up': 'Up one level',
   'cmd.upTip': 'Up one level (Backspace)',
   'cmd.path': 'Path',
+  'cmd.pathHidden': 'Hidden part of the path',
   'cmd.stop': 'Stop',
   'cmd.rescan': 'Rescan',
   'cmd.rescanTip': 'Rescan (F5)',
@@ -87,7 +104,14 @@ export const en = {
   'cmd.pane': 'Details pane',
   'cmd.showPane': 'Show details pane',
   'cmd.hidePane': 'Hide details pane',
-  'cmd.progress': 'Scan progress',
+
+  /* search box (Ctrl+F) */
+  'search.placeholder': 'Search {drive}',
+  'search.label': 'Search files and folders',
+  'search.clear': 'Clear search',
+  /** count and total size of what the search found */
+  'search.found': '{items} · {size}',
+  'search.none': 'No matches',
 
   /* details pane */
   'pane.contains': 'Contains',
@@ -95,13 +119,24 @@ export const en = {
   'pane.folderLocked': "This folder can't be deleted",
   'pane.fileLocked': "This file can't be deleted",
   'pane.empty': 'Point at a tile to see its details',
-  'pane.howTo': 'Click to select · Ctrl+click to add · Shift+click to select a range · Double-click to zoom in · Right-click for more',
+  /* under the greyed-out buttons while nothing is selected, one line each */
+  'pane.howToSelect': 'Click to select, Ctrl or Shift + click for more',
+  'pane.howToMore': 'Double-click to zoom in, right-click for more',
   'pane.byType': 'By type',
+  'pane.byAge': 'By age',
+  'pane.colorBy': 'Colour tiles by',
+  'pane.typeTip': 'Colour by file type. A closed folder takes the type that fills it most.',
+  'pane.ageTip': 'Colour by when the files were last changed: the newer, the warmer. A folder takes the age of most of its bytes.',
   'pane.highlight': 'Highlight only {cat}',
+  'pane.editBands': 'Change the bands',
+  'pane.bandsDone': 'Done',
+  'pane.bandsHint': 'Pick where the bands split.',
+  'pane.bandsReset': 'Reset',
   'pane.afterScan': 'Shown after the scan',
 
   /* treemap and status bar */
   'stage.label': 'Treemap of disk usage. Arrow keys move the selection, Enter zooms in, Backspace goes up a level, Delete moves to the Recycle Bin.',
+  'stage.progress': 'Scan progress',
   'stage.rects': '{n} rects',
   'stage.idle': 'Idle · 0 fps',
   'stage.draw': 'Draw {ms} ms',
@@ -113,13 +148,15 @@ export const en = {
 
   /* context menu */
   'menu.freeNote': 'The empty part of this drive. Start with the biggest tiles.',
-  'menu.zoomGroup': 'Zoom in to see these items',
+  'menu.zoomGroup': 'Zoom in',
   'menu.zoomFolder': 'Zoom into this folder',
   'menu.reveal': 'Show in File Explorer',
   'menu.copyPath': 'Copy path',
   'menu.copyPaths': 'Copy {n} paths',
   'menu.emptyBin': 'Empty Recycle Bin…',
   'menu.purge': 'Delete permanently…',
+  'menu.more': 'Show more options',
+  'menu.moreMixed': "Windows' menu works only for items in one folder.",
 
   /* confirmations */
   'confirm.purgeTitle': 'Delete permanently?',
@@ -148,6 +185,10 @@ export const en = {
   'toast.copiedOne': 'Path copied',
   'toast.copiedMany': '{n} paths copied',
   'toast.path': 'Path',
+  'toast.shellFailed': "Couldn't open the Windows menu",
+  'toast.settingsCleared': 'Saved settings cleared',
+  'toast.settingsClearedBody': 'Tessera left nothing in the registry. Next time it opens with the default window size and view.',
+  'toast.settingsFailed': "Couldn't clear the saved settings",
   'err.layoutData': "Couldn't read the layout data",
   'err.layout': "Couldn't get the layout",
   'err.scanStart': "Couldn't start the scan",
@@ -161,6 +202,7 @@ export const en = {
   'preview.perfTip': 'Show frame rate and rect count (Ctrl+Shift+F)',
   'preview.reveal': 'The preview has no real files',
   'preview.revealBody': 'With the scan core, this runs explorer.exe /select,"{path}"',
+  'preview.shellBody': "With the scan core, this opens Windows' own context menu for these items.",
   'preview.admin': "The preview doesn't restart",
   'preview.adminBody': 'In the Tessera app, this button restarts Tessera as administrator so it can scan by reading the MFT, which is much faster.',
   'preview.live': 'Simulated live update',
@@ -180,13 +222,14 @@ export const en = {
   'core.freeHint': 'Space on this drive that nothing uses yet',
   'core.unscannedHint': "Used space the scan hasn't reached yet. It shrinks as the scan goes on.",
   'core.group': 'Small items',
-  'core.groupHint': 'Items too small to draw, merged into one tile. Zoom into the folder to see them.',
+  'core.groupHint': 'Items too small to draw, merged into one tile. Double-click it to see them.',
   'core.hiberfil': 'To free it, turn off hibernation: run powercfg /h off in an administrator terminal.',
   'core.pagefile': 'Change it under Advanced system settings › Performance › Virtual memory.',
   'core.windowsOld': 'A backup of your previous Windows. Removing it with Disk Cleanup is safest.',
   'core.personal': 'This is one of your personal folders. Windows and your apps use it.',
   'core.temp': 'Windows and your apps keep temporary files in this folder.',
   'core.noItem': 'This item no longer exists.',
+  'core.badSize': '“{word}” is not a size or an age. Try >1GB, <500MB or >1y.',
   'mock.dataLabel': 'Data',
   'mock.systemFolder': 'System folder, protected',
   'mock.cloud': 'OneDrive online-only file: large, but takes almost no disk space',

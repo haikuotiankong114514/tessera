@@ -89,8 +89,8 @@ pub(crate) struct Stat {
     pub size: u64,
     /// Logical length.
     pub logical: u64,
-    /// Last write time ([`crate::Node::mtime`] units, 0 = unknown).
-    pub mtime: u32,
+    /// Last write time, a FILETIME (0 if not known).
+    pub modified: u64,
 }
 
 impl Stat {
@@ -265,7 +265,7 @@ impl Tree {
             if !out.is_empty() {
                 out.push(b'\\');
             }
-            out.extend_from_slice(self.name(n));
+            out.extend_from_slice(&self.name(n));
         }
         out
     }
@@ -287,12 +287,15 @@ impl Tree {
             // the name decides a file's category
             let parent = self.node(id).parent;
             self.touch(parent);
-            let off = self.names.push(new_name);
-            let n = self.node_mut(id);
+            let (off, len) = self.names.push(new_name);
+            let n = self.slot_mut(id);
             n.name_off = off;
-            n.name_len = new_name.len() as u16;
+            n.name_len = len;
+            n.flags = n
+                .flags
+                .with_name_cat_only(crate::category::name_code(new_name));
         }
-        let n = *self.node(id);
+        let n = self.node(id);
         if n.parent == new_parent {
             return true;
         }
@@ -305,19 +308,18 @@ impl Tree {
             cur = self.node(cur).next_sibling;
         }
         if prev.is_none() {
-            self.node_mut(old).first_child = n.next_sibling;
+            self.set_first_child(old, n.next_sibling);
         } else {
-            self.node_mut(prev).next_sibling = n.next_sibling;
+            self.slot_mut(prev).next_sibling = n.next_sibling;
         }
-        self.add_to_ancestors(old, n.size.wrapping_neg(), n.logical.wrapping_neg());
+        self.add_to_ancestors(old, n.size().wrapping_neg(), n.logical().wrapping_neg());
         // Link at the head of the new parent's list.
         let first = self.node(new_parent).first_child;
-        let m = self.node_mut(id);
+        let m = self.slot_mut(id);
         m.parent = new_parent;
         m.next_sibling = first;
-        let p = self.node_mut(new_parent);
-        p.first_child = id;
-        self.add_to_ancestors(new_parent, n.size, n.logical);
+        self.set_first_child(new_parent, id);
+        self.add_to_ancestors(new_parent, n.size(), n.logical());
         true
     }
 }
@@ -465,7 +467,7 @@ impl Applier<'_> {
     }
 
     fn delete(&mut self, id: NodeId) {
-        let n = *self.tree.node(id);
+        let n = self.tree.node(id);
         if n.flags.contains(NodeFlags::METAFILE) {
             return;
         }
@@ -479,7 +481,7 @@ impl Applier<'_> {
     /// disk is of another kind (file / directory / reparse point): the node
     /// is then deleted and the caller adds a new one.
     fn update(&mut self, id: NodeId, stat: &Stat) -> bool {
-        let n = *self.tree.node(id);
+        let n = self.tree.node(id);
         if n.flags.contains(NodeFlags::METAFILE) {
             return true;
         }
@@ -500,13 +502,12 @@ impl Applier<'_> {
             // Another name counts the bytes; it is brought up to date (or
             // this one takes over) after the batch.
             self.check_links(id);
-        } else if !n.is_dir() && (n.size != stat.size || n.logical != stat.logical) {
+        } else if !n.is_dir() && (n.size() != stat.size || n.logical() != stat.logical) {
             self.tree.set_file_size(id, stat.size, stat.logical);
             changed = true;
         }
-        // A new time alone doesn't move any rectangle: not counted as a change.
-        if stat.mtime != 0 && n.mtime != stat.mtime {
-            self.tree.set_mtime(id, stat.mtime);
+        if !n.is_dir() && self.tree.set_modified(id, stat.modified) {
+            changed = true;
         }
         if changed {
             self.t.modified += 1;
@@ -534,8 +535,8 @@ impl Applier<'_> {
             size,
             logical,
             flags,
-            stat.mtime,
         );
+        self.tree.set_modified(id, stat.modified);
         self.t.created += 1;
         self.t.dirs.insert(parent);
         if scan && stat.is_dir() && !flags.contains(NodeFlags::REPARSE) {
@@ -579,7 +580,7 @@ impl Applier<'_> {
         if !self.tree.is_live(id) {
             return;
         }
-        let n = *self.tree.node(id);
+        let n = self.tree.node(id);
         if !n.is_dir()
             || n.flags
                 .intersects(NodeFlags(NodeFlags::REPARSE.0 | NodeFlags::METAFILE.0))
@@ -840,8 +841,8 @@ impl Applier<'_> {
                 }
                 return;
             };
-            let n = *self.tree.node(id);
-            if n.parent != p || self.tree.name(id) != &c.name[..] {
+            let n = self.tree.node(id);
+            if n.parent != p || self.tree.name(id) != c.name[..] {
                 match self.tree.find_child(p, &c.name) {
                     Some(other) if other != id => self.delete(other),
                     _ => {}
@@ -872,7 +873,7 @@ impl Applier<'_> {
             // Existing directories are not probed: attributes come with
             // the record (their reparse state is checked when it changes).
             Info::Unknown if self.tree.node(id).is_dir() => {
-                let n = *self.tree.node(id);
+                let n = self.tree.node(id);
                 let flags = flags_from_attributes(c.attributes, 0);
                 let merged = NodeFlags((n.flags.0 & !ATTR_FLAGS.0) | (flags.0 & ATTR_FLAGS.0));
                 if merged != n.flags {
@@ -912,7 +913,7 @@ impl Applier<'_> {
             .find(|&id| counts(id))
             .or(nodes.first().copied())?;
         for id in nodes {
-            let n = *self.tree.node(id);
+            let n = self.tree.node(id);
             let mut flags = n.flags;
             let (size, logical) = if id == keep {
                 flags.remove(NodeFlags::HARDLINK);
@@ -921,7 +922,7 @@ impl Applier<'_> {
                 flags.insert(NodeFlags::HARDLINK);
                 (0, 0)
             };
-            if flags == n.flags && size == n.size && logical == n.logical {
+            if flags == n.flags && size == n.size() && logical == n.logical() {
                 continue;
             }
             self.tree.set_flags(id, flags);
@@ -1307,7 +1308,7 @@ pub(crate) mod tests {
             reparse_tag: 0,
             size: size.div_ceil(4096) * 4096,
             logical: size,
-            mtime: 0,
+            modified: 0,
         }
     }
 
@@ -1419,7 +1420,7 @@ pub(crate) mod tests {
                 } else {
                     (stat.size, stat.logical)
                 };
-                b.push_wtf8(name, s, l, flags, stat.mtime);
+                b.push_wtf8_at(name, s, l, flags, stat.modified);
                 if stat.is_dir() && !stat.flags().contains(NodeFlags::REPARSE) {
                     subdirs.push(path.clone());
                 }
@@ -1529,7 +1530,7 @@ pub(crate) mod tests {
         let t = shared.read().unwrap();
         let id = t.lookup_relative(rel.as_bytes())?;
         let n = t.node(id);
-        Some((id, n.size, n.logical, n.flags))
+        Some((id, n.size(), n.logical(), n.flags))
     }
 
     /// The live tree as sorted `path size/logical` lines.
@@ -1544,7 +1545,7 @@ pub(crate) mod tests {
                 out.push(if n.is_dir() {
                     format!("{path}\\")
                 } else {
-                    format!("{path} {}/{}", n.size, n.logical)
+                    format!("{path} {}/{}", n.size(), n.logical())
                 });
                 stack.push(c);
             }
@@ -1596,12 +1597,12 @@ pub(crate) mod tests {
         let old = t.lookup_relative(b"docs\\old").unwrap();
         let music = t.lookup_relative(b"music").unwrap();
         let docs = t.lookup_relative(b"docs").unwrap();
-        let before = t.node(NodeId::ROOT).size;
+        let before = t.node(NodeId::ROOT).size();
         assert!(t.move_node(old, music, b"archive"));
         t.check_invariants().unwrap();
         assert!(t.lookup_relative(b"music\\archive\\c.bin").is_some());
         assert_eq!(t.child_count(docs), 2);
-        assert_eq!(t.node(NodeId::ROOT).size, before);
+        assert_eq!(t.node(NodeId::ROOT).size(), before);
         // Into its own subtree, or the root: refused.
         assert!(!t.move_node(music, old, b"loop"));
         assert!(!t.move_node(NodeId::ROOT, music, b"x"));
@@ -1637,6 +1638,39 @@ pub(crate) mod tests {
         // Nothing changed: nothing applied.
         let r = run(&shared, &mut fs, vec![changed("docs\\a.txt")]);
         assert_eq!(r.applied, 0);
+    }
+
+    #[test]
+    fn files_keep_when_they_were_written() {
+        let mut fs = sample();
+        let shared = tree_of(&fs);
+        let now = crate::age::now_filetime();
+        let day = 864_000_000_000u64;
+        let at = |days: u64, size: u64| Stat {
+            modified: now - days * day,
+            ..file(size)
+        };
+        fs.put("docs\\old.log", at(400, 10));
+        fs.put("docs\\a.txt", at(40, 100));
+        let r = run(
+            &shared,
+            &mut fs,
+            vec![changed("docs\\old.log"), changed("docs\\a.txt")],
+        );
+        assert_eq!((r.created, r.modified), (1, 1));
+        let age = |rel: &str| {
+            let t = shared.read().unwrap();
+            t.age(t.lookup_relative(rel.as_bytes()).unwrap())
+        };
+        assert_eq!(age("docs\\old.log"), crate::age::byte_of_days(400.0));
+        // only the time changed: still applied, so the colour follows
+        assert_eq!(age("docs\\a.txt"), crate::age::byte_of_days(40.0));
+        fs.put("docs\\a.txt", at(2, 100));
+        let r = run(&shared, &mut fs, vec![changed("docs\\a.txt")]);
+        assert_eq!(r.modified, 1);
+        assert_eq!(age("docs\\a.txt"), crate::age::byte_of_days(2.0));
+        // folders have no age of their own
+        assert_eq!(age("docs"), crate::age::UNKNOWN);
     }
 
     #[test]
@@ -1980,7 +2014,7 @@ pub(crate) mod tests {
     fn root_size(shared: &SharedTree) -> (u64, u64) {
         let t = shared.read().unwrap();
         let n = t.node(NodeId::ROOT);
-        (n.size, n.logical)
+        (n.size(), n.logical())
     }
 
     /// The tree has the paths of `fs`, and each file's bytes are counted on
@@ -2002,13 +2036,13 @@ pub(crate) mod tests {
                 None => {
                     let n = t.node(t.lookup_relative(path).unwrap());
                     assert!(!n.flags.contains(NodeFlags::HARDLINK));
-                    assert_eq!((n.size, n.logical), (stat.size, stat.logical));
+                    assert_eq!((n.size(), n.logical()), (stat.size, stat.logical));
                 }
             }
         }
         for paths in files.values() {
             let stat = fs.entries[&fold_key(paths[0])].1;
-            let nodes: Vec<&crate::Node> = paths
+            let nodes: Vec<crate::Node> = paths
                 .iter()
                 .map(|p| t.node(t.lookup_relative(p).unwrap()))
                 .collect();
@@ -2019,13 +2053,13 @@ pub(crate) mod tests {
             let names: Vec<_> = paths.iter().map(|p| String::from_utf8_lossy(p)).collect();
             assert_eq!(counting.len(), 1, "one of {names:?} counts the bytes");
             assert_eq!(
-                (counting[0].size, counting[0].logical),
+                (counting[0].size(), counting[0].logical()),
                 (stat.size, stat.logical),
                 "{names:?}"
             );
             for n in &nodes {
                 if n.flags.contains(NodeFlags::HARDLINK) {
-                    assert_eq!((n.size, n.logical), (0, 0), "{names:?}");
+                    assert_eq!((n.size(), n.logical()), (0, 0), "{names:?}");
                 }
             }
         }

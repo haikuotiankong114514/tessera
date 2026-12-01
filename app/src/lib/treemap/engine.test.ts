@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Kind, type Layout, type Rect } from '../backend/codec';
-import type { Theme } from '../theme';
+import { makeColoring } from '../coloring';
+import { makeTheme } from '../theme';
 import { nearlySame, TreemapEngine, type EngineHost, type Painter } from './engine';
 import { fluentMotion } from './motion';
 
@@ -14,14 +15,15 @@ afterAll(() => {
 });
 
 function rect(id: number, x: number, y: number, w: number, h: number): Rect {
-  return { id, parent: 0, target: 0, count: 0, x, y, w, h, size: 1000, name: '', depth: 1, kind: Kind.File, cat: 0, flags: 0, header: 0 };
+  return { id, parent: 0, target: 0, count: 0, x, y, w, h, size: 1000, name: '', depth: 1, kind: Kind.File, cat: 0, flags: 0, header: 0, hit: 0, age: 0 };
 }
 
-const layout = (rects: Rect[]): Layout => ({ view: 0, rev: 1, bytesPerPx: 1, rects });
+const layout = (rects: Rect[]): Layout => ({ view: 0, rev: 1, bytesPerPx: 1, search: 0, rects });
 
 function engine() {
   const canvas = { getContext: () => ({}) } as unknown as HTMLCanvasElement;
-  const host: EngineHost = { sel: new Set<number>(), hoverId: null, filter: null, scanning: false, reduced: false, theme: {} as Theme };
+  const theme = makeTheme('light', null);
+  const host: EngineHost = { sel: new Set<number>(), hoverId: null, filter: null, coloring: makeColoring('type', theme, []), hits: false, scanning: false, reduced: false, theme };
   const painter = { scene() {}, overlay() {}, inOverlay: () => false, light: 0, reset() {} } as Painter;
   return new TreemapEngine(canvas, host, painter, fluentMotion, 6);
 }
@@ -51,5 +53,22 @@ describe('live layouts', () => {
     expect(nearlySame(a, { x: 0.4, y: -0.4, w: 99.7, h: 50.2 })).toBe(true);
     expect(nearlySame(a, { x: 0, y: 0, w: 100.6, h: 50 })).toBe(false);
     expect(nearlySame(a, { x: 0.3, y: 0, w: 100.3, h: 50 })).toBe(false); // right edge moved 0.6
+  });
+});
+
+describe('levels', () => {
+  it('let a group with the same id leave instead of moving into the new one', () => {
+    const e = engine();
+    const G = 0x80000000 + 5;
+    e.apply(layout([rect(1, 10, 10, 200, 100), rect(G, 210, 10, 100, 100)]), 'instant');
+    const old = e.items.get(G)!;
+    const cam = () => ({ A: { x: 210, y: 10, w: 100, h: 100 }, B: { x: 0, y: 0, w: 400, h: 300 } });
+    e.apply(layout([rect(7, 0, 0, 300, 300), rect(G, 300, 0, 100, 300)]), 'zoom', { cam, renew: [G] });
+    const fresh = e.items.get(G)!;
+    expect(fresh).not.toBe(old);
+    // the old group leaves, growing with the camera to fill the stage
+    expect(old.rm).toBe(true);
+    expect(old.id).toBeLessThan(0);
+    expect(e.items.get(old.id)).toBe(old);
   });
 });

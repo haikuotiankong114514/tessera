@@ -1,11 +1,12 @@
 /** Native-shell adapter. Rendering, animation, hit testing, batching, caches and
  * the binary codec are the upstream implementation, not a parallel renderer. */
 import { TreemapEngine, type EngineHost, type MotionKind } from './lib/treemap/engine';
-import { FluentPainter } from './lib/treemap/paint';
+import { FluentPainter, paintStyle } from './lib/treemap/paint';
 import { fluentMotion, fluentLayout } from './lib/treemap/motion';
 import { makeTheme } from './lib/theme';
+import { makeColoring } from './lib/coloring';
 import { decodeLayout, isNodeId, Kind } from './lib/backend/codec';
-import { setLang, t, tn } from './lib/i18n.svelte';
+import { groupName, setLang, t } from './lib/i18n.svelte';
 
 type State = { generation: number; view: number; logical: boolean; scanning: boolean; ready: boolean; rev: number;
   scheme: 'light' | 'dark'; accent: string; selection: number[]; reduced: boolean; lang: string; active: boolean; filter?: number };
@@ -16,7 +17,13 @@ const gpu = document.querySelector<HTMLCanvasElement>('#gpu')!;
 const message = document.querySelector<HTMLDivElement>('#message')!;
 const tip = document.querySelector<HTMLDivElement>('#tip')!;
 let state: State | null = null;
-const host: EngineHost = { sel: new Set(), hoverId: null, filter: null, scanning: false, reduced: false, theme: makeTheme('light', null) };
+const initialTheme = makeTheme('light', null);
+const host: EngineHost = {
+  sel: new Set(), hoverId: null, filter: null, coloring: makeColoring('type', initialTheme, []),
+  hits: false, scanning: false, reduced: false, theme: initialTheme,
+};
+// The native bridge requests Rust's default layout, which uses the classic folder insets.
+paintStyle.folders = 'classic';
 const engine = new TreemapEngine(canvas, host, new FluentPainter('-apple-system, system-ui, sans-serif', 0), fluentMotion, fluentLayout.outer, gpu);
 let inFlight = false;
 let pending: MotionKind | null = null;
@@ -106,7 +113,7 @@ function syncHover() {
   engine.kick();
   if (!hit || !state) return;
   const rect = hit.r;
-  if (rect.kind === Kind.Group) showTip(tn('smallItems', rect.count));
+  if (rect.kind === Kind.Group) showTip(groupName(rect.count, rect.note));
   else if (rect.kind === Kind.Free) showTip(t('free'));
   else if (rect.kind === Kind.Unscanned) showTip(t('unscanned'));
   else if (rect.name) showTip(rect.name);
@@ -164,7 +171,15 @@ canvas.addEventListener('keydown',e=>{
   }
   else if(e.key==='Escape')select([]);
 });
-const appearance=()=>{ if(!state)return;host.theme=makeTheme(state.scheme,{light:state.accent,dark:state.accent});host.reduced=state.reduced;document.documentElement.style.colorScheme=state.scheme;engine.painter.reset();engine.invalidate(); };
+function appearance() {
+  if (!state) return;
+  host.theme = makeTheme(state.scheme, { light: state.accent, dark: state.accent });
+  host.coloring = makeColoring('type', host.theme, []);
+  host.reduced = state.reduced;
+  document.documentElement.style.colorScheme = state.scheme;
+  engine.painter.reset();
+  engine.invalidate();
+}
 win.tessera={
   update(next: State){const old=state;state=next;host.scanning=next.scanning && next.active;host.sel=new Set(next.selection);host.filter=next.filter ?? null;
     if (old?.lang !== next.lang) setLang(next.lang);
@@ -175,7 +190,7 @@ win.tessera={
       lastSelected = null;
     }
     if (!old || old.generation !== next.generation) {
-      engine.apply({ view: next.view, rev: next.rev, bytesPerPx: 0, rects: [] }, 'instant');
+      engine.apply({ view: next.view, rev: next.rev, bytesPerPx: 0, search: 0, rects: [] }, 'instant');
       message.textContent = next.scanning ? (next.lang === 'zh-CN' ? '正在发现文件…' : 'Discovering files…') : '';
     }
     if(!old || old.scheme!==next.scheme || old.accent!==next.accent || old.reduced!==next.reduced)appearance();

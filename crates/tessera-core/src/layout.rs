@@ -20,6 +20,36 @@
 //!    other siblings; its `cat` is the category with the most bytes among
 //!    its files. A single small sibling is shown as itself rather than as a
 //!    group of one.
+//!
+//!    With `minSide` (CSS px, not counting the gap) every tile drawn is at
+//!    least that wide and tall, since a thin sliver hardly reads as a tile,
+//!    and with `minWidth` every folder tile is at least that wide, since a
+//!    folder is known by its name, which is written across (a file is known
+//!    by its colour and can be as small as `minSide` either way):
+//!    `minHeight` likewise makes every folder tile at least that tall. With
+//!    `sizeFit` a folder tile instead has room for its own size label on
+//!    one line: it is at least as wide as the label (and `minWidth`) and
+//!    `sizeFit.height` tall; the label's width follows from the size as the
+//!    UI writes it and the glyph widths the UI measured (see
+//!    [`SizeFit`]). Below, a folder's least width and height are these:
+//!    * siblings whose area would be below `1.3 x (minSide + gap)²`, or
+//!      for a folder `1.3 x (max(minSide, least width) + gap) x
+//!      (max(minSide, least height) + gap)`, go to the group at once (a
+//!      tile with barely enough area seldom comes out square enough), and
+//!      the group takes its place among the others by its size instead of
+//!      coming last;
+//!    * squarifying (rule 3), an item that would come out shorter than
+//!      `minSide + gap` along a row already that thick starts the next row
+//!      instead, so small items do not line up as slivers beside a big one;
+//!    * after squarifying, the first sibling (in rank order) that came out
+//!      shorter or narrower than `minSide` and every one after it join the
+//!      group, and so does every folder before it that is only below its
+//!      least width or height; the folder is laid out again;
+//!    * a group (or a single left-over sibling), an UNSCANNED or a FREE
+//!      tile that is still too thin is left out, and the others take its
+//!      room;
+//!    * this repeats at most 12 times; a tile still too thin after that is
+//!      not drawn and its room stays empty.
 //! 3. Squarified treemap (Bruls, Huijsing and van Wijk, "Squarified
 //!    Treemaps", 2000) into the parent's inner box: siblings in rank order
 //!    are added to a row along the shorter side of the free space while
@@ -55,6 +85,25 @@
 //!    numbers the caller passes in [`RootExtras`]: UNSCANNED (`used -
 //!    scanned` while scanning, only above 64 MiB), ranked first, and FREE
 //!    (the volume's free bytes), ranked last.
+//! 8. With a search ([`LayoutEngine::layout_with`]), every record's `hit`
+//!    says how much of it the search found; a group gets the share of its
+//!    items' bytes, so it stays findable when a match has no tile.
+//! 9. A level ([`LayoutEngine::layout_level`]) is a view of what a group
+//!    holds: the view folder's children except the ids the caller hides
+//!    (those drawn with tiles of their own on the way down: the folder,
+//!    then each level above). It is laid out like the folder, without
+//!    pseudo tiles, except that its group takes at most
+//!    [`LEVEL_GROUP_SHARE`] of the map, so the siblings beside it get the
+//!    rest: siblings keep their own tiles, in rank order, while each one
+//!    still gets rule 2's least area at that scale, and the rest form the
+//!    group. The group also gets at least rule 2's least area, so it is
+//!    always drawn; one drawn smaller or bigger than its size would take
+//!    has the NOT_TO_SCALE note. A level never shows a group of one: an
+//!    item left over alone gets a tile of its own, drawn like the group
+//!    (at least the least area, NOT_TO_SCALE when that is more than its
+//!    size would take). A level never shows only its group (on a canvas
+//!    of any sane size), so opening the group again and again reaches
+//!    every item. `bytesPerPx` is that of the siblings.
 //!
 //! Folders are opened largest first, so if the internal safety cap of
 //! [`MAX_RECORDS`] records is ever reached, the big structure is complete
@@ -62,22 +111,24 @@
 //!
 //! # Buffer
 //!
-//! Little-endian. A 32-byte header, `count` records of 52 bytes, then the
+//! Little-endian. A 36-byte header, `count` records of 56 bytes, then the
 //! UTF-8 name pool.
 //!
 //! ```text
-//! header (32 bytes)
+//! header (36 bytes)
 //!   0  u32  magic       0x4C525354 ("TSRL")
 //!   4  u16  version     1
-//!   6  u16  headerSize  32
+//!   6  u16  headerSize  36
 //!   8  u32  count       number of records
-//!  12  u32  recordSize  52
+//!  12  u32  recordSize  56
 //!  16  u32  namesLen    bytes in the name pool
 //!  20  u32  view        echo of the request
 //!  24  u32  rev         tree revision this layout was computed from
 //!  28  f32  bytesPerPx  bytes represented by one px² at this view
+//!  32  u32  search      id of the search whose hits are in the records
+//!                       ([`crate::search::Hits::id`]), 0 = none
 //!
-//! record (52 bytes)
+//! record (56 bytes)
 //!   0  u32  id          node id, or ids::FREE / ids::UNSCANNED, or
 //!                       ids::GROUP_BIT | folder id for a group
 //!   4  u32  parent      id of the enclosing rect, ids::NONE at the top level
@@ -99,10 +150,23 @@
 //!                       open folders, pseudo tiles and anything without files
 //!  49  u8   flags       see [`flags`]
 //!  50  u8   header      header band height in px, 0 = none
-//!  51  u8   reserved    0
+//!  51  u8   hit         with a search: how much of it matches, 0 (none) to
+//!                       255 (all), see [`crate::search::share_of`]; for a
+//!                       group, over the items in it; 0 for pseudo tiles
+//!                       and without a search
+//!  52  u8   age         when it was last written, see [`crate::age`]; for
+//!                       folders and groups the size-weighted mean over the
+//!                       files in them; 0 = not known, and for pseudo tiles
+//!  53  u8   note        see [`note`]: NOT_TO_SCALE for a level's group
+//!                       drawn smaller or bigger than its size, or a lone
+//!                       item left over drawn bigger (rule 9); FILES and
+//!                       FOLDERS for what a group holds
+//!  54  u8[2]            reserved, 0
 //! ```
 //!
 //! Records are in paint order: a folder always comes before its children.
+//! Readers take the header and record sizes from the header, so fields can
+//! be added at the end of either.
 //! Names are sent for files and folders at least `labelMinW` x `labelMinH`
 //! big and for every folder with a header; WTF-8 names that are not valid
 //! UTF-8 are converted lossily. `bytesPerPx` is the view's total size
@@ -114,14 +178,16 @@ use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::age::{self, Mean};
+use crate::search::{Hits, share_of};
 use crate::tree::Node;
 use crate::{Error, NodeFlags, NodeId, Result, Tree, category, wtf8};
 
 /// `"TSRL"` read as a little-endian `u32`.
 pub const MAGIC: u32 = 0x4C52_5354;
 pub const VERSION: u16 = 1;
-pub const HEADER_SIZE: usize = 32;
-pub const RECORD_SIZE: usize = 52;
+pub const HEADER_SIZE: usize = 36;
+pub const RECORD_SIZE: usize = 56;
 /// Safety cap on the number of records in one layout. Never reached with
 /// sane styles (a 4K canvas holds at most ~75,000 tiles of 110 px²).
 /// `maxPerDir` is clamped to `MAX_RECORDS - 3` so the top level fits too.
@@ -170,6 +236,19 @@ pub mod flags {
     pub const SCANNING: u8 = 1 << 7;
 }
 
+/// Bits of the record's `note` byte.
+pub mod note {
+    /// Its area is not in proportion to its size: a level's group, drawn
+    /// smaller so the siblings beside it get room, or a level's group or
+    /// lone left-over item drawn bigger so it can be pointed at (rule 9).
+    pub const NOT_TO_SCALE: u8 = 1 << 0;
+    /// A group holds files (so the UI can name it: small files, small
+    /// folders, or both).
+    pub const FILES: u8 = 1 << 1;
+    /// A group holds folders.
+    pub const FOLDERS: u8 = 1 << 2;
+}
+
 /// Which size the areas are proportional to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SizeMode {
@@ -184,8 +263,8 @@ impl SizeMode {
     #[inline]
     pub fn of(self, node: &Node) -> u64 {
         match self {
-            SizeMode::Disk => node.size,
-            SizeMode::Logical => node.logical,
+            SizeMode::Disk => node.size(),
+            SizeMode::Logical => node.logical(),
         }
     }
 }
@@ -205,6 +284,19 @@ pub struct LayoutStyle {
     pub min_header_w: f32,
     /// Siblings smaller than this (px²) are merged into a group.
     pub min_area: f32,
+    /// No tile is narrower or shorter than this (CSS px, the gap not
+    /// counted): thinner ones join the group (rule 2). 0 turns it off.
+    pub min_side: f32,
+    /// No folder tile is narrower than this (CSS px, the gap not counted),
+    /// so it has room for a few letters of its name (rule 2). 0 turns it
+    /// off.
+    pub min_width: f32,
+    /// No folder tile is shorter than this (CSS px, the gap not counted;
+    /// rule 2). 0 turns it off; `size_fit` replaces it.
+    pub min_height: f32,
+    /// Every folder tile has room for its own size label on one line
+    /// (rule 2). `None` turns it off.
+    pub size_fit: Option<SizeFit>,
     /// A folder opens only if its area is above `min_area * recurse`.
     pub recurse: f32,
     /// A folder opens only if its area is above this share (0 to 1) of the
@@ -219,10 +311,73 @@ pub struct LayoutStyle {
     pub label_min_h: f32,
 }
 
+/// Rule 2's size fit: what the UI needs to write a folder's size on one
+/// line, in CSS px, measured in its own font. The label is the size as the
+/// UI formats it: `5.00 TB`, `12.3 GB` / `123 GB`, `4.5 MB` / `45 MB`,
+/// `123 KB`, `1,023 bytes` (units of 1,024). Its width is the number's
+/// digits at `digit` each and its separators at `dot` each, then `space`
+/// and the unit, plus `inset`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SizeFit {
+    /// The widest digit.
+    pub digit: f32,
+    /// The wider of `.` and `,`.
+    pub dot: f32,
+    /// The space between the number and the unit.
+    pub space: f32,
+    /// The unit: bytes, KB, MB, GB, TB.
+    pub units: [f32; 5],
+    /// Room the folder leaves round the label, on both sides together.
+    pub inset: f32,
+    /// The least height of a folder tile with the label.
+    pub height: f32,
+}
+
+impl SizeFit {
+    /// The width of `bytes`' label plus the inset.
+    pub fn width(&self, bytes: u64) -> f32 {
+        // the label's number as [`size_label`] has it, its unit and decimals
+        let (key, n) = size_label(bytes);
+        let (unit, places) = [(4, 2), (3, 0), (3, 1), (2, 0), (2, 1), (1, 0), (0, 0)][key as usize];
+        let digits = (n / 10u64.pow(places))
+            .checked_ilog10()
+            .map_or(1, |d| d + 1)
+            + places;
+        let dots = if unit == 0 {
+            // bytes, with thousands separators
+            (digits - 1) / 3
+        } else {
+            u32::from(places > 0)
+        };
+        digits as f32 * self.digit
+            + dots as f32 * self.dot
+            + self.space
+            + self.units[unit]
+            + self.inset
+    }
+}
+
 /// Default `recurse`: with `min_area` 110, a folder must be over 6,600 px²
 /// (about 80 x 80 px) to open, so that an open folder has room for a few
 /// labelled tiles under its header.
 pub const RECURSE: f32 = 60.0;
+/// Default `min_side`: a tile is at least 24 px on each side, a little
+/// more than the 13 x 20 px of Windows' standard arrow pointer at the same
+/// scale, so every tile can be pointed at.
+pub const MIN_SIDE: f32 = 24.0;
+/// Default `min_width`: the width a tile needs to show its name (the
+/// default `label_min_w`), so every folder tile is named.
+pub const MIN_WIDTH: f32 = 44.0;
+/// Times a folder is laid out again at most to get rid of thin tiles.
+const MIN_SIDE_PASSES: usize = 12;
+/// Rule 2: up front, a sibling needs this many times the least area for a
+/// tile of `minSide` (by `minWidth` for a folder). Squarify seldom makes a
+/// tile square, so one with barely that area nearly always comes out a
+/// little too thin and is folded afterwards, and every smaller sibling
+/// with it.
+const MIN_SIDE_ROOM: f64 = 1.3;
+/// Rule 9: in a level, the group takes at most this share of the map.
+pub const LEVEL_GROUP_SHARE: f64 = 1.0 / 3.0;
 /// Default `open_share`: a folder must also be over 0.25 % of the map to
 /// open. This only matters on maps over 2.6 million px² (about
 /// 2000 x 1300), where it keeps a very large window from opening more
@@ -238,6 +393,10 @@ impl Default for LayoutStyle {
             header: 21.0,
             min_header_w: 60.0,
             min_area: 110.0,
+            min_side: MIN_SIDE,
+            min_width: MIN_WIDTH,
+            min_height: 0.0,
+            size_fit: None,
             recurse: RECURSE,
             open_share: OPEN_SHARE,
             max_depth: 14,
@@ -288,17 +447,17 @@ pub struct RootExtras {
 #[derive(Default)]
 pub struct LayoutEngine {
     ranks: HashMap<u32, Rank, BuildHasherDefault<IdHasher>>,
-    /// Main category of closed folders (rule 6), by folder id.
+    /// Main category and age of closed folders (rule 6) and of folders in
+    /// groups, by folder id.
     tints: HashMap<u32, Tint, BuildHasherDefault<IdHasher>>,
+    /// [`Tree::redated_seq`] at the last layout.
+    redated: u64,
     generation: u32,
-    /// Category per node id, [`CAT_UNKNOWN`] until first needed.
-    cats: Vec<u8>,
     /// Protected node ids (sorted) and the tree length they were found at.
     protected: Option<(usize, Vec<u32>)>,
     scratch: Scratch,
 }
 
-const CAT_UNKNOWN: u8 = 254;
 /// Rank entries unused for this many layouts may be dropped.
 const RANK_TTL: u32 = 64;
 
@@ -308,12 +467,13 @@ struct Rank {
     used: u32,
 }
 
-/// A closed folder's main category, and the size it was found at.
+/// A closed folder's main category and age, and the size they were found at.
 #[derive(Clone, Copy)]
 struct Tint {
     size: u64,
     mode: SizeMode,
     cat: u8,
+    age: u8,
     used: u32,
 }
 
@@ -326,8 +486,31 @@ impl LayoutEngine {
     pub fn reset(&mut self) {
         self.ranks.clear();
         self.tints.clear();
-        self.cats.clear();
+        self.redated = 0;
         self.protected = None;
+    }
+
+    /// Forgets the tints of the folders above files whose age changed
+    /// since the last layout (a write that keeps a file's size would not
+    /// move a folder's size enough to refresh its tint).
+    fn forget_redated(&mut self, tree: &Tree) {
+        let now = tree.redated_seq();
+        if now == self.redated {
+            return;
+        }
+        match tree.redated_since(self.redated) {
+            Some(dirs) => {
+                for d in dirs {
+                    let mut cur = d;
+                    while !cur.is_none() && cur.index() < tree.len() {
+                        self.tints.remove(&cur.0);
+                        cur = tree.node(cur).parent;
+                    }
+                }
+            }
+            None => self.tints.clear(),
+        }
+        self.redated = now;
     }
 
     /// Lays out `req.view` and returns the encoded buffer (see the module
@@ -340,10 +523,38 @@ impl LayoutEngine {
         extras: RootExtras,
         rev: u32,
     ) -> Vec<u8> {
+        self.layout_with(tree, req, extras, rev, None)
+    }
+
+    /// [`LayoutEngine::layout`] with the hits of a search in the records'
+    /// `hit` byte and its id in the header.
+    pub fn layout_with(
+        &mut self,
+        tree: &Tree,
+        req: &LayoutRequest,
+        extras: RootExtras,
+        rev: u32,
+        hits: Option<&Hits>,
+    ) -> Vec<u8> {
+        self.layout_level(tree, req, None, extras, rev, hits)
+    }
+
+    /// [`LayoutEngine::layout_with`], or with `hide` a level of `req.view`
+    /// (rule 9): its children except the ids in `hide`, which must be
+    /// sorted ascending. A level has no pseudo tiles, so `extras` is not
+    /// used then.
+    pub fn layout_level(
+        &mut self,
+        tree: &Tree,
+        req: &LayoutRequest,
+        hide: Option<&[u32]>,
+        extras: RootExtras,
+        rev: u32,
+        hits: Option<&Hits>,
+    ) -> Vec<u8> {
+        debug_assert!(hide.is_none_or(|h| h.is_sorted()), "hide must be sorted");
         self.generation = self.generation.wrapping_add(1);
-        if self.cats.len() < tree.len() {
-            self.cats.resize(tree.len(), CAT_UNKNOWN);
-        }
+        self.forget_redated(tree);
         let protected = match self.protected.take() {
             Some((len, ids)) if len == tree.len() => ids,
             _ => crate::delete::protected_nodes(tree),
@@ -355,9 +566,12 @@ impl LayoutEngine {
             ranks: &mut self.ranks,
             tints: &mut self.tints,
             generation: self.generation,
-            cats: &mut self.cats,
             protected: &protected,
             recycle_bin: recycle_bin(tree),
+            hits,
+            hide,
+            level_area: None,
+            level_boost: 1.0,
             s: std::mem::take(&mut self.scratch),
             touched: 0,
         };
@@ -380,7 +594,7 @@ impl LayoutEngine {
 
 /// The `$Recycle.Bin` folder, if the tree root is a volume root.
 fn recycle_bin(tree: &Tree) -> Option<NodeId> {
-    if !crate::delete::is_root_name(tree.name(NodeId::ROOT)) {
+    if !crate::delete::is_root_name(&tree.name(NodeId::ROOT)) {
         return None;
     }
     tree.find_child(NodeId::ROOT, b"$Recycle.Bin")
@@ -416,6 +630,18 @@ struct Style {
     header: f64,
     min_header_w: f64,
     min_area: f64,
+    /// `min_side` plus the gap: the least width and height of a cell
+    /// before it is inset; 0 when that limit is off.
+    min_cell: f64,
+    /// `min_width` plus the gap: the least width of a folder's cell; 0 when
+    /// off.
+    min_cell_w: f64,
+    /// `min_height` plus the gap: the least height of a folder's cell; 0
+    /// when off.
+    min_cell_h: f64,
+    /// Rule 2's size fit, with its height plus the gap.
+    size_fit: Option<(SizeFit, f64)>,
+    gap: f64,
     /// `min_area * recurse`.
     open_min: f64,
     open_share: f64,
@@ -438,6 +664,7 @@ impl Style {
             }
         };
         let min_area = v(s.min_area).max(1.0);
+        let with_gap = |x: f64| if x > 0.0 { x + v(s.gap) } else { 0.0 };
         Style {
             outer: v(s.outer),
             pad: v(s.pad),
@@ -445,6 +672,17 @@ impl Style {
             header: v(s.header).min(255.0),
             min_header_w: v(s.min_header_w),
             min_area,
+            min_cell: with_gap(v(s.min_side)),
+            min_cell_w: with_gap(v(s.min_width)),
+            min_cell_h: with_gap(v(s.min_height)),
+            size_fit: s
+                .size_fit
+                .filter(|f| {
+                    let w = [f.digit, f.dot, f.space, f.inset, f.height];
+                    w.iter().chain(&f.units).all(|x| x.is_finite() && *x >= 0.0)
+                })
+                .map(|f| (f, with_gap(v(f.height)))),
+            gap: v(s.gap),
             open_min: min_area * v(s.recurse),
             open_share: v(s.open_share).min(1.0),
             open_area: 0.0,
@@ -456,6 +694,66 @@ impl Style {
             label_h: v(s.label_min_h),
         }
     }
+
+    /// Rule 2's `minSide` / `minWidth` / `minHeight` / `sizeFit` are on.
+    fn min_size(&self) -> bool {
+        self.min_cell > 0.0
+            || self.min_cell_w > 0.0
+            || self.min_cell_h > 0.0
+            || self.size_fit.is_some()
+    }
+
+    /// The least width and height of the cell of a folder of `size`
+    /// bytes: `minWidth` by `minHeight`, or with the size fit room for its
+    /// size label (and still `minWidth`).
+    fn folder_cell(&self, size: u64) -> (f64, f64) {
+        match &self.size_fit {
+            Some((f, h)) => (self.min_cell_w.max(f.width(size) as f64 + self.gap), *h),
+            None => (self.min_cell_w, self.min_cell_h),
+        }
+    }
+
+    /// Whether a cell (before the inset) is big enough for a tile: at
+    /// least `minSide` either way, and for a folder (`Some` of its size)
+    /// its least width and height.
+    fn fit(&self, c: &BoxF, folder: Option<u64>) -> Fit {
+        if c.w.min(c.h) < self.min_cell {
+            return Fit::Small;
+        }
+        if let Some(size) = folder {
+            let (w, h) = self.folder_cell(size);
+            if c.w < w || c.h < h {
+                return Fit::Narrow;
+            }
+        }
+        Fit::Ok
+    }
+
+    /// The least area a sibling can have before it goes to the group at
+    /// once: `min_area`, and room for a cell of `minSide` either way (and
+    /// for a folder, `Some` of its size, its least width and height) with
+    /// [`MIN_SIDE_ROOM`] to spare.
+    fn least_area(&self, folder: Option<u64>) -> f64 {
+        let (w, h) = folder.map_or((0.0, 0.0), |size| self.folder_cell(size));
+        self.min_area
+            .max(self.min_cell.max(w) * self.min_cell.max(h) * MIN_SIDE_ROOM)
+    }
+}
+
+/// An item's size if it is a folder's tile, for rule 2's folder minimum.
+fn folder_size(tree: &Tree, it: &Item) -> Option<u64> {
+    (matches!(it.kind, ItemKind::Node) && tree.node(it.node).is_dir()).then_some(it.size)
+}
+
+/// How a cell meets rule 2's minimum sizes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fit {
+    Ok,
+    /// A folder at least `minSide` either way but below its least width
+    /// or height.
+    Narrow,
+    /// Shorter or narrower than `minSide`.
+    Small,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -485,7 +783,11 @@ enum ItemKind {
     /// `node` is the folder whose children were merged.
     Group {
         count: u32,
+        /// how many of `count` are folders
+        dirs: u32,
         cat: u8,
+        hit: u8,
+        age: u8,
     },
     Free,
     Unscanned,
@@ -496,6 +798,20 @@ struct Item {
     kind: ItemKind,
     node: NodeId,
     size: u64,
+    /// What the area is laid out from: the size, but less for a level's
+    /// group (rule 9).
+    weight: u64,
+}
+
+impl Item {
+    fn new(kind: ItemKind, node: NodeId, size: u64) -> Item {
+        Item {
+            kind,
+            node,
+            size,
+            weight: size,
+        }
+    }
 }
 
 /// One record before encoding.
@@ -511,6 +827,9 @@ struct Rec {
     cat: u8,
     flags: u8,
     header: u8,
+    hit: u8,
+    age: u8,
+    note: u8,
 }
 
 /// A folder tile waiting to be opened.
@@ -544,10 +863,48 @@ impl PartialEq for Pending {
 
 impl Eq for Pending {}
 
+/// What `collect` merged into the group, before rule 2's `minSide` adds to
+/// it, and what else the folder shows.
+#[derive(Clone, Copy)]
+struct Rest {
+    folder: NodeId,
+    n: u32,
+    /// The last sibling counted in: with `n == 1`, the only one.
+    one: NodeId,
+    /// How many of `n` are folders.
+    dirs: u32,
+    sum: u64,
+    /// Bytes of it the search found ([`hit_part`]).
+    hit: u64,
+    tally: [u64; category::COUNT],
+    age: Mean,
+    unscanned: u64,
+    free: u64,
+}
+
+impl Default for Rest {
+    fn default() -> Self {
+        Rest {
+            folder: NodeId::ROOT,
+            n: 0,
+            one: NodeId::ROOT,
+            dirs: 0,
+            sum: 0,
+            hit: 0,
+            tally: [0; category::COUNT],
+            age: Mean::default(),
+            unscanned: 0,
+            free: 0,
+        }
+    }
+}
+
 /// Buffers reused between layouts.
 #[derive(Default)]
 struct Scratch {
+    /// The siblings that get their own tiles, in rank order.
     kids: Vec<Kid>,
+    rest: Rest,
     items: Vec<Item>,
     areas: Vec<f64>,
     boxes: Vec<BoxF>,
@@ -555,6 +912,8 @@ struct Scratch {
     recs: Vec<Rec>,
     heap: BinaryHeap<Pending>,
     stack: Vec<NodeId>,
+    /// Per record: the ages of what an open folder holds.
+    means: Vec<Mean>,
 }
 
 /// One layout in progress.
@@ -565,9 +924,17 @@ struct Run<'a> {
     ranks: &'a mut HashMap<u32, Rank, BuildHasherDefault<IdHasher>>,
     tints: &'a mut HashMap<u32, Tint, BuildHasherDefault<IdHasher>>,
     generation: u32,
-    cats: &'a mut [u8],
     protected: &'a [u32],
     recycle_bin: Option<NodeId>,
+    hits: Option<&'a Hits>,
+    /// The children of the view left out of a level (rule 9), sorted.
+    hide: Option<&'a [u32]>,
+    /// While a level's own children are laid out: the area of its box, for
+    /// the group's least and most area (rule 9).
+    level_area: Option<f64>,
+    /// How many times its least area a level's group gets; doubled while
+    /// it still comes out too thin.
+    level_boost: f64,
     s: Scratch,
     touched: usize,
 }
@@ -599,7 +966,7 @@ impl Run<'_> {
             return 0.0;
         }
         self.st.open_area = self.st.open_min.max(self.st.open_share * map.w * map.h);
-        let (unscanned, free) = if view == NodeId::ROOT {
+        let (unscanned, free) = if view == NodeId::ROOT && self.hide.is_none() {
             (
                 extras.unscanned.filter(|&u| u > UNSCANNED_MIN).unwrap_or(0),
                 extras.free.unwrap_or(0),
@@ -608,8 +975,18 @@ impl Run<'_> {
             (0, 0)
         };
         let area = map.w * map.h;
-        let total = self.collect(view, area, unscanned, free);
+        let mut total = match self.hide {
+            Some(hide) => {
+                self.level_area = Some(area);
+                self.collect_level(view, area, hide)
+            }
+            None => self.collect(view, area, unscanned, free),
+        };
         self.place(map);
+        if self.level_area.take().is_some() {
+            // the map stands for what was laid out, the group at its weight
+            total = self.s.items.iter().map(|i| i.weight).sum();
+        }
         let cells = std::mem::take(&mut self.s.cells);
         self.emit(&cells, ids::NONE, 1);
         self.s.cells = cells;
@@ -629,10 +1006,50 @@ impl Run<'_> {
             let r = &self.s.recs[i];
             if r.kind == kind::DIR_LEAF {
                 let (id, size) = (NodeId(r.id), r.size);
-                self.s.recs[i].cat = self.tint(id, size);
+                let (cat, age) = self.tint(id, size);
+                (self.s.recs[i].cat, self.s.recs[i].age) = (cat, age);
             }
         }
+        self.open_folder_ages();
         total as f64 / area
+    }
+
+    /// The age of each open folder from the records inside it, which cover
+    /// all it holds: children follow their folder, so one backward pass
+    /// sums them up.
+    fn open_folder_ages(&mut self) {
+        let s = &mut self.s;
+        let n = s.recs.len();
+        let mut at: HashMap<u32, usize, BuildHasherDefault<IdHasher>> = HashMap::default();
+        for (i, r) in s.recs.iter().enumerate() {
+            if r.kind == kind::DIR {
+                at.insert(r.id, i);
+            }
+        }
+        if at.is_empty() {
+            return;
+        }
+        s.means.clear();
+        s.means.resize(n, Mean::default());
+        for i in (0..n).rev() {
+            if s.recs[i].kind == kind::DIR {
+                s.recs[i].age = s.means[i].byte();
+            }
+            let r = &s.recs[i];
+            if let Some(&p) = at.get(&r.parent) {
+                s.means[p].add(r.age, r.size);
+            }
+        }
+    }
+
+    /// The age byte of a node of `size`: a file's own, a folder's from the
+    /// files below it (cached with its tint).
+    fn age_of(&mut self, id: NodeId, n: &Node, size: u64) -> u8 {
+        if n.is_dir() {
+            self.tint(id, size).1
+        } else {
+            self.tree.age(id)
+        }
     }
 
     /// Lays out the children of a folder tile. Returns false at the cap.
@@ -666,22 +1083,6 @@ impl Run<'_> {
         true
     }
 
-    /// Category of a node, cached.
-    #[inline]
-    fn cat(cats: &mut [u8], tree: &Tree, id: NodeId, n: &Node) -> u8 {
-        if n.is_dir() {
-            return category::NONE;
-        }
-        match cats.get_mut(id.index()) {
-            Some(c) if *c != CAT_UNKNOWN => *c,
-            Some(c) => {
-                *c = category::of_node(tree, id);
-                *c
-            }
-            None => category::of_node(tree, id),
-        }
-    }
-
     /// The rank size of a node, with 25 % hysteresis (rule 1).
     #[inline]
     fn rank(&mut self, id: NodeId, size: u64) -> u64 {
@@ -705,20 +1106,32 @@ impl Run<'_> {
         }
     }
 
+    /// The category a group member counts its bytes for: a file's own, a
+    /// folder's main category (rule 6), so a group of folders is tinted by
+    /// what fills them too.
+    fn member_cat(&mut self, id: NodeId, n: &Node, size: u64) -> u8 {
+        if n.is_dir() {
+            self.tint(id, size).0
+        } else {
+            category::of(n)
+        }
+    }
+
     /// The category with the most bytes below a closed folder of `size`
-    /// (rule 6), from the cache while the size stays within 1/8 of the size
-    /// it was found at.
-    fn tint(&mut self, dir: NodeId, size: u64) -> u8 {
+    /// (rule 6) and the size-weighted age of its files, from the cache while
+    /// the size stays within 1/8 of the size they were found at.
+    fn tint(&mut self, dir: NodeId, size: u64) -> (u8, u8) {
         let (mode, generation) = (self.mode, self.generation);
         if let Some(t) = self.tints.get_mut(&dir.0)
             && t.mode == mode
             && size.abs_diff(t.size) <= t.size / 8
         {
             t.used = generation;
-            return t.cat;
+            return (t.cat, t.age);
         }
         let tree = self.tree;
         let mut tally = [0u64; category::COUNT];
+        let mut ages = Mean::default();
         let stack = &mut self.s.stack;
         stack.clear();
         stack.push(dir);
@@ -730,26 +1143,29 @@ impl Run<'_> {
                     if n.is_dir() {
                         stack.push(c);
                     } else {
-                        let cat = Self::cat(self.cats, tree, c, n);
+                        let cat = category::of(&n);
+                        let bytes = mode.of(&n);
                         if let Some(t) = tally.get_mut(cat as usize) {
-                            *t += mode.of(n);
+                            *t += bytes;
                         }
+                        ages.add(tree.age(c), bytes);
                     }
                 }
                 c = n.next_sibling;
             }
         }
-        let cat = main_category(&tally);
+        let (cat, age) = (main_category(&tally), ages.byte());
         self.tints.insert(
             dir.0,
             Tint {
                 size,
                 mode,
                 cat,
+                age,
                 used: generation,
             },
         );
-        cat
+        (cat, age)
     }
 
     /// Fills `s.items` with what `folder` shows in a box of `area` px², in
@@ -761,41 +1177,55 @@ impl Run<'_> {
         // The threshold comes from the folder's own size (the sum over its
         // children), so one pass over the siblings sorts them out; the
         // areas use the sum actually seen.
-        let expect = mode.of(dir).saturating_add(unscanned).saturating_add(free);
-        let threshold = (self.st.min_area * expect as f64 / area).ceil() as u64;
+        let expect = mode.of(&dir).saturating_add(unscanned).saturating_add(free);
+        // The least area a tile can have (rule 2), as a size; with the
+        // size fit, each folder's depends on its own size.
+        let scale = expect as f64 / area;
+        let at_least = |st: &Style, folder| (st.least_area(folder) * scale).ceil() as u64;
+        let file_min = at_least(&self.st, None);
+        let folder_min = self
+            .st
+            .size_fit
+            .is_none()
+            .then(|| at_least(&self.st, Some(0)));
         self.s.kids.clear();
         self.s.items.clear();
         let mut total = unscanned.saturating_add(free);
-        let (mut small_n, mut small_sum) = (0u32, 0u64);
+        let empty = Rest {
+            folder,
+            unscanned,
+            free,
+            ..Rest::default()
+        };
+        let mut rest = empty;
         let mut lone = None;
-        let mut tally = [0u64; category::COUNT];
         let mut c = dir.first_child;
         while !c.is_none() {
             // Siblings added in one batch have consecutive ids; stepping
             // by index lets the CPU run ahead of the sibling links.
             loop {
                 let n = tree.node(c);
-                let size = mode.of(n);
+                let size = mode.of(&n);
                 if size > 0 && !n.is_deleted() {
                     total = total.saturating_add(size);
-                    if size >= threshold {
+                    let least = if !n.is_dir() {
+                        file_min
+                    } else {
+                        folder_min.unwrap_or_else(|| at_least(&self.st, Some(size)))
+                    };
+                    if size >= least {
                         self.s.kids.push(Kid {
                             size,
                             rank: 0,
                             node: c,
                         });
                     } else {
-                        small_n += 1;
-                        small_sum = small_sum.saturating_add(size);
                         lone = Some(Kid {
                             size,
                             rank: 0,
                             node: c,
                         });
-                        let cat = Self::cat(self.cats, tree, c, n);
-                        if (cat as usize) < category::COUNT {
-                            tally[cat as usize] += size;
-                        }
+                        self.join(&mut rest, c, &n, size);
                     }
                 }
                 let next = n.next_sibling;
@@ -806,10 +1236,10 @@ impl Run<'_> {
                 c = NodeId(c.0 + 1);
             }
         }
-        if small_n == 1 {
+        if rest.n == 1 {
             // A group of one would hide a name for nothing.
             self.s.kids.extend(lone);
-            (small_n, small_sum, tally) = (0, 0, [0; category::COUNT]);
+            rest = empty;
         }
         let mut kids = std::mem::take(&mut self.s.kids);
         for k in kids.iter_mut() {
@@ -819,66 +1249,171 @@ impl Run<'_> {
             let keep = self.st.max_per_dir;
             kids.select_nth_unstable_by(keep, by_rank);
             for k in &kids[keep..] {
-                small_n += 1;
-                small_sum = small_sum.saturating_add(k.size);
-                let cat = Self::cat(self.cats, tree, k.node, tree.node(k.node));
-                if (cat as usize) < category::COUNT {
-                    tally[cat as usize] += k.size;
-                }
+                self.join(&mut rest, k.node, &tree.node(k.node), k.size);
             }
             kids.truncate(keep);
         }
         kids.sort_unstable_by(by_rank);
-
-        let items = &mut self.s.items;
-        if unscanned > 0 {
-            items.push(Item {
-                kind: ItemKind::Unscanned,
-                node: folder,
-                size: unscanned,
-            });
-        }
-        items.extend(kids.iter().map(|k| Item {
-            kind: ItemKind::Node,
-            node: k.node,
-            size: k.size,
-        }));
-        if small_n > 0 {
-            items.push(Item {
-                kind: ItemKind::Group {
-                    count: small_n,
-                    cat: main_category(&tally),
-                },
-                node: folder,
-                size: small_sum,
-            });
-        }
-        if free > 0 {
-            items.push(Item {
-                kind: ItemKind::Free,
-                node: folder,
-                size: free,
-            });
-        }
         self.s.kids = kids;
+        self.s.rest = rest;
+        self.push_items();
         total
     }
 
+    /// Fills `s.items` with what a level of `folder` shows in a box of
+    /// `area` px² (rule 9): its children not in `hide`, as many with tiles
+    /// of their own as rule 2 allows when the group takes at most
+    /// [`LEVEL_GROUP_SHARE`] of the box, the rest in the group. Returns the
+    /// total size.
+    fn collect_level(&mut self, folder: NodeId, area: f64, hide: &[u32]) -> u64 {
+        let tree = self.tree;
+        let mode = self.mode;
+        let mut kids = std::mem::take(&mut self.s.kids);
+        kids.clear();
+        let mut total = 0u64;
+        for c in tree.children(folder) {
+            let n = tree.node(c);
+            let size = mode.of(&n);
+            if size > 0 && !n.is_deleted() && hide.binary_search(&c.0).is_err() {
+                total = total.saturating_add(size);
+                kids.push(Kid {
+                    size,
+                    rank: 0,
+                    node: c,
+                });
+            }
+        }
+        for k in kids.iter_mut() {
+            k.rank = self.rank(k.node, k.size);
+        }
+        kids.sort_unstable_by(by_rank);
+        // With the group capped, the box stands for min(total, kept / (1 -
+        // share)) bytes; a sibling keeps its tile while every one kept so
+        // far still gets its least area at that scale. The scale only
+        // shrinks as more are kept, so the first that fails ends it.
+        let (mut keep, mut kept, mut room) = (0, 0u64, f64::INFINITY);
+        for k in kids.iter().take(self.st.max_per_dir) {
+            let least = self
+                .st
+                .least_area(tree.node(k.node).is_dir().then_some(k.size));
+            let r = room.min(k.size as f64 / least);
+            let sum = kept.saturating_add(k.size);
+            let drawn = (total as f64).min(sum as f64 / (1.0 - LEVEL_GROUP_SHARE));
+            if r * area < drawn {
+                break;
+            }
+            (keep, kept, room) = (keep + 1, sum, r);
+        }
+        let mut rest = Rest {
+            folder,
+            ..Rest::default()
+        };
+        for k in &kids[keep..] {
+            self.join(&mut rest, k.node, &tree.node(k.node), k.size);
+        }
+        // (one left over alone is drawn as itself: see group_item)
+        kids.truncate(keep);
+        self.s.kids = kids;
+        self.s.rest = rest;
+        self.push_items();
+        total
+    }
+
+    /// Counts sibling `id` (`n`, of `size`) into the group.
+    fn join(&mut self, rest: &mut Rest, id: NodeId, n: &Node, size: u64) {
+        rest.n += 1;
+        rest.one = id;
+        rest.dirs += u32::from(n.is_dir());
+        rest.sum = rest.sum.saturating_add(size);
+        rest.hit = rest.hit.saturating_add(hit_part(self.hits, id, size));
+        let cat = self.member_cat(id, n, size);
+        if let Some(t) = rest.tally.get_mut(cat as usize) {
+            *t += size;
+        }
+        let a = self.age_of(id, n, size);
+        rest.age.add(a, size);
+    }
+
+    /// The group of `rest` as an item, laid out at its size, or in a level
+    /// (rule 9) beside `others` bytes of tiles at most
+    /// [`LEVEL_GROUP_SHARE`] of the box and at least the least area of a
+    /// tile. In a level, one left over alone is that item itself, weighed
+    /// the same way: a group of one would only ask for another level.
+    fn group_item(&self, rest: &Rest, others: u64) -> Item {
+        let lone = self.level_area.is_some() && rest.n == 1;
+        let mut it = if lone {
+            Item::new(ItemKind::Node, rest.one, rest.sum)
+        } else {
+            Item::new(
+                ItemKind::Group {
+                    count: rest.n,
+                    dirs: rest.dirs,
+                    cat: main_category(&rest.tally),
+                    hit: share_of(rest.hit, rest.sum),
+                    age: rest.age.byte(),
+                },
+                rest.folder,
+                rest.sum,
+            )
+        };
+        if let Some(area) = self.level_area
+            && others > 0
+        {
+            // the group's share of the box is w / (others + w)
+            let most = others as f64 * LEVEL_GROUP_SHARE / (1.0 - LEVEL_GROUP_SHARE);
+            let folder = (lone && self.tree.node(rest.one).is_dir()).then_some(rest.sum);
+            let least = self.st.least_area(folder) * self.level_boost;
+            let least = if area > 2.0 * least {
+                others as f64 * least / (area - least)
+            } else {
+                0.0
+            };
+            it.weight = (it.size as f64)
+                .clamp(least, most.max(least))
+                .round()
+                .max(1.0) as u64;
+        }
+        it
+    }
+
+    /// Fills `s.items` from `s.kids` and `s.rest` in paint order:
+    /// UNSCANNED, the siblings, the group, FREE.
+    fn push_items(&mut self) {
+        let rest = self.s.rest;
+        let others: u64 = self.s.kids.iter().map(|k| k.size).sum();
+        let group = (rest.n > 0).then(|| self.group_item(&rest, others));
+        let s = &mut self.s;
+        let items = &mut s.items;
+        items.clear();
+        if rest.unscanned > 0 {
+            items.push(Item::new(ItemKind::Unscanned, rest.folder, rest.unscanned));
+        }
+        items.extend(
+            s.kids
+                .iter()
+                .map(|k| Item::new(ItemKind::Node, k.node, k.size)),
+        );
+        items.extend(group);
+        if rest.free > 0 {
+            items.push(Item::new(ItemKind::Free, rest.folder, rest.free));
+        }
+    }
+
     /// Squarifies `s.items` into `b`, insets every cell by `gap / 2` and
-    /// keeps those at least 1 px wide and tall in `s.cells` (rule 3).
+    /// keeps those at least 1 px wide and tall in `s.cells` (rule 3), and
+    /// at least `minSide` (rule 2).
     fn place(&mut self, b: BoxF) {
+        let min_size = self.st.min_size();
+        if min_size {
+            self.fit_min_size(b);
+        } else {
+            self.squarify_items(b);
+        }
+        let tree = self.tree;
+        let st = &self.st;
         let s = &mut self.s;
         s.cells.clear();
-        let total: f64 = s.items.iter().map(|i| i.size as f64).sum();
-        if total <= 0.0 {
-            return;
-        }
-        let scale = b.w * b.h / total;
-        s.areas.clear();
-        s.areas
-            .extend(s.items.iter().map(|i| i.size as f64 * scale));
-        squarify(&s.areas, b, &mut s.boxes);
-        let g = self.st.half_gap;
+        let g = st.half_gap;
         for (it, c) in s.items.iter().zip(&s.boxes) {
             let r = BoxF {
                 x: c.x + g,
@@ -886,10 +1421,168 @@ impl Run<'_> {
                 w: c.w - 2.0 * g,
                 h: c.h - 2.0 * g,
             };
-            if r.w >= 1.0 && r.h >= 1.0 {
+            if r.w >= 1.0
+                && r.h >= 1.0
+                && !(min_size && st.fit(c, folder_size(tree, it)) != Fit::Ok)
+            {
                 s.cells.push((*it, r));
             }
         }
+    }
+
+    /// Squarifies `s.items` into `b`, into `s.boxes` (cells before the
+    /// inset).
+    fn squarify_items(&mut self, b: BoxF) {
+        let min = if self.st.min_size() {
+            self.st.min_cell
+        } else {
+            0.0
+        };
+        let s = &mut self.s;
+        s.boxes.clear();
+        let total: f64 = s.items.iter().map(|i| i.weight as f64).sum();
+        if total <= 0.0 {
+            return;
+        }
+        let scale = b.w * b.h / total;
+        s.areas.clear();
+        s.areas
+            .extend(s.items.iter().map(|i| i.weight as f64 * scale));
+        squarify(&s.areas, b, min, &mut s.boxes);
+    }
+
+    /// Rule 2 with `minSide` / `minWidth`: lays `s.items` out again until
+    /// no sibling is too small, moving those into the group and leaving out
+    /// a group or pseudo tile that is too small itself.
+    fn fit_min_size(&mut self, b: BoxF) {
+        let tree = self.tree;
+        let mut cut = self.s.kids.len();
+        let mut no_group = false;
+        let (mut no_unscanned, mut no_free) = (false, false);
+        // siblings (indexes into `kids`) that are folders only too narrow
+        let mut narrow: Vec<usize> = Vec::new();
+        self.level_boost = 1.0;
+        for _ in 0..MIN_SIDE_PASSES {
+            let (head, group) = self.min_size_items(cut, no_group, no_unscanned, no_free);
+            self.squarify_items(b);
+            let mut first = None;
+            narrow.clear();
+            let mut group_thin = false;
+            let mut dropped = false;
+            for (i, (it, c)) in self.s.items.iter().zip(&self.s.boxes).enumerate() {
+                let fit = self.st.fit(c, folder_size(tree, it));
+                if fit == Fit::Ok {
+                    continue;
+                }
+                if group == Some(i) {
+                    group_thin = true;
+                    continue;
+                }
+                match it.kind {
+                    ItemKind::Unscanned => (no_unscanned, dropped) = (true, true),
+                    ItemKind::Free => (no_free, dropped) = (true, true),
+                    _ => {
+                        let k = i - head - usize::from(group.is_some_and(|g| i > g));
+                        if fit == Fit::Narrow {
+                            narrow.push(k);
+                        } else {
+                            first = Some(first.map_or(k, |f: usize| f.min(k)));
+                        }
+                    }
+                }
+            }
+            if first.is_some() || !narrow.is_empty() {
+                // The first sibling too small and every one after it join
+                // the group, and so do the narrow folders before it: those
+                // move to the end of the ones kept, in the same order.
+                let end = first.unwrap_or(cut);
+                narrow.retain(|&k| k < end);
+                let kids = &mut self.s.kids[..end];
+                let mut keep = 0;
+                for i in 0..end {
+                    if narrow.binary_search(&i).is_err() {
+                        kids.swap(keep, i);
+                        keep += 1;
+                    }
+                }
+                // the kept ones stay in order; the narrow ones end up
+                // behind them shuffled, so put those back in rank order
+                kids[keep..].sort_unstable_by(by_rank);
+                (cut, no_group) = (keep, false);
+            } else if group_thin && self.level_area.is_some() && self.level_boost < 16.0 {
+                // a level's group (or lone item) is never left out (rule 9):
+                // give it more
+                self.level_boost *= 2.0;
+            } else if group_thin && !no_group {
+                no_group = true;
+            } else if !dropped {
+                return;
+            }
+        }
+    }
+
+    /// Fills `s.items` for [`Self::fit_min_size`]: the siblings before
+    /// `cut` get their own tiles, the rest join the group, which goes in
+    /// among them by its size. Returns how many items come before the
+    /// siblings (UNSCANNED) and where the group is, if any.
+    fn min_size_items(
+        &mut self,
+        cut: usize,
+        no_group: bool,
+        no_unscanned: bool,
+        no_free: bool,
+    ) -> (usize, Option<usize>) {
+        let tree = self.tree;
+        let mut rest = self.s.rest;
+        for i in cut..self.s.kids.len() {
+            let k = self.s.kids[i];
+            self.join(&mut rest, k.node, &tree.node(k.node), k.size);
+        }
+        let level = self.level_area.is_some();
+        let group = if no_group || rest.n == 0 {
+            None
+        } else if rest.n == 1 && self.s.rest.n == 0 && self.level_area.is_none() {
+            // a group of one would hide a name for nothing (in a level,
+            // group_item draws it big enough to be pointed at)
+            let k = self.s.kids[cut];
+            Some(Item::new(ItemKind::Node, k.node, k.size))
+        } else {
+            let others = self.s.kids[..cut].iter().map(|k| k.size).sum();
+            Some(self.group_item(&rest, others))
+        };
+        let s = &mut self.s;
+        let items = &mut s.items;
+        items.clear();
+        let mut head = 0;
+        if rest.unscanned > 0 && !no_unscanned {
+            items.push(Item::new(ItemKind::Unscanned, rest.folder, rest.unscanned));
+            head = 1;
+        }
+        let kids = &s.kids[..cut];
+        let at = group.map(|g| {
+            // by its size among the others (in a level by its weight)
+            let rank = if matches!(g.kind, ItemKind::Node) && !level {
+                s.kids[cut].rank
+            } else {
+                g.weight
+            };
+            kids.iter()
+                .position(|k| k.rank < rank)
+                .unwrap_or(kids.len())
+        });
+        for (i, k) in kids.iter().enumerate() {
+            if at == Some(i) {
+                items.extend(group);
+            }
+            items.push(Item::new(ItemKind::Node, k.node, k.size));
+        }
+        if at == Some(kids.len()) {
+            items.extend(group);
+        }
+        if rest.free > 0 && !no_free {
+            items.push(Item::new(ItemKind::Free, rest.folder, rest.free));
+        }
+        (head, at.map(|a| head + a))
     }
 
     /// Appends records for `cells` and queues the folders that open.
@@ -908,6 +1601,13 @@ impl Run<'_> {
                 cat: category::NONE,
                 flags: 0,
                 header: 0,
+                hit: 0,
+                age: age::UNKNOWN,
+                note: if it.weight != it.size {
+                    note::NOT_TO_SCALE
+                } else {
+                    0
+                },
             };
             match it.kind {
                 ItemKind::Free => {
@@ -917,13 +1617,27 @@ impl Run<'_> {
                     (rec.id, rec.target, rec.kind) =
                         (ids::UNSCANNED, ids::UNSCANNED, kind::UNSCANNED);
                 }
-                ItemKind::Group { count, cat } => {
+                ItemKind::Group {
+                    count,
+                    dirs,
+                    cat,
+                    hit,
+                    age,
+                } => {
                     rec.id = ids::GROUP_BIT | it.node.0;
-                    (rec.count, rec.cat, rec.kind) = (count, cat, kind::GROUP);
+                    (rec.count, rec.cat, rec.kind, rec.hit) = (count, cat, kind::GROUP, hit);
+                    rec.age = age;
+                    if count > dirs {
+                        rec.note |= note::FILES;
+                    }
+                    if dirs > 0 {
+                        rec.note |= note::FOLDERS;
+                    }
                 }
                 ItemKind::Node => {
                     let n = tree.node(it.node);
-                    rec.flags = self.flags(it.node, n);
+                    rec.hit = self.hits.map_or(0, |h| h.share(it.node));
+                    rec.flags = self.flags(it.node, &n);
                     if n.is_dir() {
                         let st = &self.st;
                         let header =
@@ -954,7 +1668,8 @@ impl Run<'_> {
                             rec.kind = kind::DIR_LEAF;
                         }
                     } else {
-                        rec.cat = Self::cat(self.cats, tree, it.node, n);
+                        rec.cat = category::of(&n);
+                        rec.age = tree.age(it.node);
                     }
                 }
             }
@@ -999,6 +1714,7 @@ impl Run<'_> {
         out.extend_from_slice(&req.view.0.to_le_bytes());
         out.extend_from_slice(&rev.to_le_bytes());
         out.extend_from_slice(&(bytes_per_px as f32).to_le_bytes());
+        out.extend_from_slice(&self.hits.map_or(0, |h| h.id).to_le_bytes());
         for r in recs {
             let named = matches!(r.kind, kind::FILE | kind::DIR | kind::DIR_LEAF)
                 && (r.header > 0 || (r.b.w >= self.st.label_w && r.b.h >= self.st.label_h));
@@ -1019,11 +1735,22 @@ impl Run<'_> {
             out.extend_from_slice(&r.size.to_le_bytes());
             out.extend_from_slice(&off.to_le_bytes());
             out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&[r.depth, r.kind, r.cat, r.flags, r.header, 0]);
+            out.extend_from_slice(&[r.depth, r.kind, r.cat, r.flags, r.header, r.hit]);
+            out.extend_from_slice(&[r.age, r.note, 0, 0]);
         }
         out[16..20].copy_from_slice(&(names.len() as u32).to_le_bytes());
         out.extend_from_slice(&names);
         out
+    }
+}
+
+/// About how many of `id`'s `size` bytes match the search, from its share.
+#[inline]
+fn hit_part(hits: Option<&Hits>, id: NodeId, size: u64) -> u64 {
+    match hits.map_or(0, |h| h.share(id)) {
+        0 => 0,
+        255 => size,
+        s => (size as u128 * s as u128 / 254) as u64,
     }
 }
 
@@ -1061,9 +1788,9 @@ fn push_name(out: &mut Vec<u8>, tree: &Tree, top: NodeId, bottom: NodeId) {
             out.extend_from_slice(" \u{203A} ".as_bytes());
         }
         let raw = tree.name(n);
-        match std::str::from_utf8(raw) {
+        match std::str::from_utf8(&raw) {
             Ok(s) => out.extend_from_slice(s.as_bytes()),
-            Err(_) => out.extend_from_slice(wtf8::to_string_lossy(raw).as_bytes()),
+            Err(_) => out.extend_from_slice(wtf8::to_string_lossy(&raw).as_bytes()),
         }
     }
     if out.len() - start > u16::MAX as usize {
@@ -1085,7 +1812,13 @@ fn worst(sum: f64, lo: f64, hi: f64, side: f64) -> f64 {
 
 /// Squarified layout of `areas` (which sum to the area of `b`) into `b`.
 /// Writes one box per area, in order, to `out`.
-fn squarify(areas: &[f64], b: BoxF, out: &mut Vec<BoxF>) {
+///
+/// With `min` > 0 (rule 2's `minSide` plus the gap), an item that would
+/// come out shorter than `min` along a row that is already `min` thick
+/// starts the next row instead. Plain squarify happily lines small items
+/// up as flat slivers beside a big one, because the big one's shape
+/// decides when a row is done.
+fn squarify(areas: &[f64], b: BoxF, min: f64, out: &mut Vec<BoxF>) {
     out.clear();
     let BoxF {
         mut x,
@@ -1106,6 +1839,9 @@ fn squarify(areas: &[f64], b: BoxF, out: &mut Vec<BoxF>) {
                 let a = areas[j];
                 let next = worst(sum + a, lo.min(a), hi.max(a), side);
                 if next > cur {
+                    break;
+                }
+                if min > 0.0 && sum >= min * side && lo.min(a) * side < min * (sum + a) {
                     break;
                 }
                 (sum, lo, hi, cur) = (sum + a, lo.min(a), hi.max(a), next);
@@ -1191,6 +1927,8 @@ pub struct Decoded {
     pub view: u32,
     pub rev: u32,
     pub bytes_per_px: f32,
+    /// The search shown in `hit`, 0 = none.
+    pub search: u32,
     pub records: Vec<Record>,
 }
 
@@ -1213,6 +1951,10 @@ pub struct Record {
     pub cat: u8,
     pub flags: u8,
     pub header: u8,
+    pub hit: u8,
+    pub age: u8,
+    /// See [`note`].
+    pub note: u8,
 }
 
 /// Parses and validates a layout buffer.
@@ -1270,12 +2012,16 @@ pub fn decode(buf: &[u8]) -> Result<Decoded> {
             cat: buf[o + 48],
             flags: buf[o + 49],
             header: buf[o + 50],
+            hit: buf[o + 51],
+            age: buf[o + 52],
+            note: buf[o + 53],
         });
     }
     Ok(Decoded {
         view: u32_at(20),
         rev: u32_at(24),
         bytes_per_px: f32_at(28),
+        search: u32_at(32),
         records,
     })
 }
@@ -1287,11 +2033,11 @@ pub fn header_bytes_per_px(buf: &[u8]) -> Option<f32> {
         .map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes")))
 }
 
-/// True when two encoded layouts draw the same picture: the same rects in
-/// the same order, with the same ids, names, kinds, categories, flags,
-/// headers and item counts, the same size labels (see [`size_label`]), and
-/// no edge more than `tolerance` CSS px from where it was. The revision and
-/// `bytesPerPx` are not compared. Live updates use it to skip redraws that
+/// True when two encoded layouts draw the same picture: the same search,
+/// the same rects in the same order, with the same ids, names, kinds,
+/// categories, flags, headers, hits, ages, notes and item counts, the same size labels
+/// (see [`size_label`]), and no edge more than `tolerance` CSS px from
+/// where it was. The revision and `bytesPerPx` are not compared. Live updates use it to skip redraws that
 /// would not change a single visible pixel by more than `tolerance`.
 /// Buffers that do not decode are never the same.
 pub fn same_picture(a: &[u8], b: &[u8], tolerance: f32) -> bool {
@@ -1300,6 +2046,7 @@ pub fn same_picture(a: &[u8], b: &[u8], tolerance: f32) -> bool {
     };
     let near = |p: f32, q: f32| (p - q).abs() <= tolerance;
     a.view == b.view
+        && a.search == b.search
         && a.records.len() == b.records.len()
         && a.records.iter().zip(&b.records).all(|(r, s)| {
             r.id == s.id
@@ -1311,6 +2058,9 @@ pub fn same_picture(a: &[u8], b: &[u8], tolerance: f32) -> bool {
                 && r.cat == s.cat
                 && r.flags == s.flags
                 && r.header == s.header
+                && r.hit == s.hit
+                && r.age == s.age
+                && r.note == s.note
                 && r.name == s.name
                 // only named rects show their size
                 && (r.name.is_none() || size_label(r.size) == size_label(s.size))
@@ -1365,7 +2115,7 @@ pub struct Nav {
 /// True if a folder's only child with a size is a folder, so that viewing
 /// it would show a single tile.
 fn single_folder_child(tree: &Tree, dir: NodeId, mode: SizeMode) -> bool {
-    let mut it = tree.children(dir).filter(|&c| mode.of(tree.node(c)) > 0);
+    let mut it = tree.children(dir).filter(|&c| mode.of(&tree.node(c)) > 0);
     matches!((it.next(), it.next()), (Some(c), None) if tree.node(c).is_dir())
 }
 
@@ -1384,7 +2134,7 @@ pub fn nav(tree: &Tree, id: NodeId, mode: SizeMode) -> Nav {
     let crumbs = chain
         .iter()
         .filter(|&&n| !skip(n))
-        .map(|&n| (n, wtf8::to_string_lossy(tree.name(n))))
+        .map(|&n| (n, wtf8::to_string_lossy(&tree.name(n))))
         .collect();
     let up = tree.ancestors(id).find(|&a| !skip(a));
     Nav { crumbs, up }

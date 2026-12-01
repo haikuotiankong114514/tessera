@@ -12,14 +12,17 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, ipc::Response};
-use tessera_core::layout::{self, LayoutEngine, LayoutRequest, LayoutStyle, RootExtras, SizeMode};
+use tessera_core::layout::{
+    self, LayoutEngine, LayoutRequest, LayoutStyle, RootExtras, SizeFit, SizeMode,
+};
 use tessera_core::scan::{self, ScanOptions, ScanProgress};
+use tessera_core::search::{self, Hits, Query, QueryError};
 use tessera_core::totals::{Totals, TotalsCache};
 use tessera_core::watch::{BatchReport, WatchOptions, Watcher};
-use tessera_core::{NodeFlags, NodeId, SharedTree, Tree, category, delete, tree::mtime_to_unix_ms};
+use tessera_core::{NodeFlags, NodeId, SharedTree, Tree, category, delete};
 
 use crate::i18n::{self, text};
-use crate::volumes;
+use crate::{shell_menu, volumes};
 
 /// How often `scan-progress` is sent while scanning.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
@@ -86,6 +89,12 @@ impl Core {
             .ok_or_else(|| text::NO_SCAN.get().to_string())
     }
 
+    /// Memory held by the current scan's tree, if there is one.
+    pub fn tree_memory(&self) -> Option<tessera_core::tree::TreeMemory> {
+        let s = self.current().ok()?;
+        Some(s.tree().memory())
+    }
+
     fn is_current(&self, id: u32) -> bool {
         self.session
             .read()
@@ -133,6 +142,11 @@ struct Session {
     shown: Mutex<Shown>,
     /// Changes came in while the window was minimized; tell it on restore.
     stale: AtomicBool,
+    /// What the search box found, drawn into every layout while it is set.
+    hits: Mutex<Option<Arc<Hits>>>,
+    /// Bumped by every search and every clear; a search still running
+    /// stops when it changes, and its id is the value it started with.
+    search_seq: AtomicU32,
 }
 
 /// The last layout sent to the window, and how much changed since it (or
@@ -140,11 +154,15 @@ struct Session {
 #[derive(Default)]
 struct Shown {
     req: Option<LayoutRequest>,
+    /// The level shown, if any: the ids it hides (sorted).
+    hide: Option<Vec<u32>>,
     buf: Vec<u8>,
     bytes_per_px: f64,
     /// [`Tree::changed_bytes`] and the free space at that point.
     changes: u64,
     free: u64,
+    /// [`Tree::redated_seq`] at that point.
+    redated: u64,
 }
 
 impl Session {
@@ -170,6 +188,8 @@ impl Session {
             totals: Mutex::new(TotalsCache::new()),
             shown: Mutex::new(Shown::default()),
             stale: AtomicBool::new(false),
+            hits: Mutex::new(None),
+            search_seq: AtomicU32::new(0),
         }
     }
 
@@ -178,7 +198,7 @@ impl Session {
     }
 
     fn root_size(&self) -> u64 {
-        self.tree().node(NodeId::ROOT).size
+        self.tree().node(NodeId::ROOT).size()
     }
 
     fn refresh_volume(&self) {
@@ -220,7 +240,7 @@ impl Session {
                 unscanned: (!self.done.load(Relaxed)).then(|| {
                     self.used
                         .load(Relaxed)
-                        .saturating_sub(t.node(NodeId::ROOT).size)
+                        .saturating_sub(t.node(NodeId::ROOT).size())
                 }),
             }
         } else {
@@ -229,14 +249,23 @@ impl Session {
     }
 
     /// Remembers the layout just sent to the window.
-    fn record_shown(&self, req: LayoutRequest, buf: &[u8], changes: u64) {
+    fn record_shown(
+        &self,
+        req: LayoutRequest,
+        hide: Option<Vec<u32>>,
+        buf: &[u8],
+        changes: u64,
+        redated: u64,
+    ) {
         let mut g = lock(&self.shown);
         g.req = Some(req);
+        g.hide = hide;
         g.buf.clear();
         g.buf.extend_from_slice(buf);
         g.bytes_per_px = layout::header_bytes_per_px(buf).map_or(0.0, f64::from);
         g.changes = changes;
         g.free = self.free.load(Relaxed);
+        g.redated = redated;
         self.stale.store(false, Relaxed);
     }
 
@@ -246,14 +275,24 @@ impl Session {
     /// one on screen. Changes Windows makes all the time on a system drive
     /// (logs, caches) mostly stop at the first step and cost no redraw.
     /// Renames change no bytes, so a batch that renamed or moved something
-    /// in a folder drawn open goes straight to the comparison.
+    /// in a folder drawn open goes straight to the comparison; so does one
+    /// that re-dated a file (a write to an old file, about once per file a
+    /// session), whose age band may show.
     fn needs_redraw(&self, core: &Core, rep: &BatchReport) -> bool {
         let t = self.tree();
         let now = t.changed_bytes();
-        let (req, since, free, bytes_per_px) = {
+        let redated = t.redated_seq();
+        let (req, hide, since, free, bytes_per_px, dated) = {
             let g = lock(&self.shown);
             match g.req {
-                Some(req) => (req, g.changes, g.free, g.bytes_per_px),
+                Some(req) => (
+                    req,
+                    g.hide.clone(),
+                    g.changes,
+                    g.free,
+                    g.bytes_per_px,
+                    g.redated,
+                ),
                 None => return true,
             }
         };
@@ -275,18 +314,31 @@ impl Session {
             && bytes_per_px.is_finite()
             && bytes < bytes_per_px * REDRAW_PX2
             && !(rep.moved > 0 && self.renamed_in_sight(view, &rep.dirs))
+            && redated == dated
         {
             return false;
         }
         let extras = self.extras(&t, &req);
-        let buf = lock(&core.engine).layout(&t, &req, extras, self.rev.load(Relaxed));
+        let hits = lock(&self.hits).clone();
+        let buf = lock(&core.engine).layout_level(
+            &t,
+            &req,
+            hide.as_deref(),
+            extras,
+            self.rev.load(Relaxed),
+            hits.as_deref(),
+        );
         drop(t);
         let mut g = lock(&self.shown);
-        if g.req == Some(req) && layout::same_picture(&g.buf, &buf, REDRAW_TOLERANCE_PX) {
+        if g.req == Some(req)
+            && g.hide == hide
+            && layout::same_picture(&g.buf, &buf, REDRAW_TOLERANCE_PX)
+        {
             // count again from here; later checks still compare with the
             // picture on screen, so small changes cannot creep past unseen
             g.changes = now;
             g.free = self.free.load(Relaxed);
+            g.redated = redated;
             return false;
         }
         true
@@ -294,6 +346,16 @@ impl Session {
 
     /// True when one of `dirs` (folders whose entries changed) is the view or
     /// a folder whose entries are drawn, so a rename there may show.
+    /// A search is shown and the batch changed something it found or would
+    /// find now. Its count and bytes must follow even when the map does not
+    /// change enough to draw again.
+    fn search_touched(&self, rep: &BatchReport) -> bool {
+        let Some(h) = lock(&self.hits).clone() else {
+            return false;
+        };
+        h.touched_by(&self.tree(), &rep.dirs)
+    }
+
     fn renamed_in_sight(&self, view: NodeId, dirs: &[NodeId]) -> bool {
         if dirs.contains(&view) {
             return true;
@@ -393,6 +455,9 @@ pub struct LayoutReq {
     height: f32,
     size_mode: Mode,
     style: StyleReq,
+    /// A level of the view: the ids it leaves out (see `layout_level`).
+    #[serde(default)]
+    hide: Option<Vec<u32>>,
 }
 
 #[derive(Deserialize)]
@@ -404,12 +469,41 @@ struct StyleReq {
     header: f32,
     min_header_w: f32,
     min_area: f32,
+    min_side: f32,
+    min_width: f32,
+    #[serde(default)]
+    min_height: f32,
+    #[serde(default)]
+    size_fit: Option<SizeFitReq>,
     recurse: f32,
     open_share: f32,
     max_depth: u8,
     max_per_dir: u32,
     label_min_w: f32,
     label_min_h: f32,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+struct SizeFitReq {
+    digit: f32,
+    dot: f32,
+    space: f32,
+    units: [f32; 5],
+    inset: f32,
+    height: f32,
+}
+
+impl From<SizeFitReq> for SizeFit {
+    fn from(f: SizeFitReq) -> Self {
+        SizeFit {
+            digit: f.digit,
+            dot: f.dot,
+            space: f.space,
+            units: f.units,
+            inset: f.inset,
+            height: f.height,
+        }
+    }
 }
 
 impl From<&LayoutReq> for LayoutRequest {
@@ -427,6 +521,10 @@ impl From<&LayoutReq> for LayoutRequest {
                 header: s.header,
                 min_header_w: s.min_header_w,
                 min_area: s.min_area,
+                min_side: s.min_side,
+                min_width: s.min_width,
+                min_height: s.min_height,
+                size_fit: s.size_fit.map(Into::into),
                 recurse: s.recurse,
                 open_share: s.open_share,
                 max_depth: s.max_depth,
@@ -641,7 +739,7 @@ fn on_batch(app: &AppHandle, s: &Weak<Session>, rep: &BatchReport) {
         }
         return;
     }
-    if s.needs_redraw(&core, rep) {
+    if s.search_touched(rep) || s.needs_redraw(&core, rep) {
         s.send_changed(app);
     }
 }
@@ -669,17 +767,103 @@ pub fn window_state(app: &AppHandle, focused: Option<bool>, minimized: Option<bo
 #[tauri::command]
 pub async fn layout(core: State<'_, Core>, req: LayoutReq) -> Result<Response, String> {
     let s = core.current()?;
+    let hide = req.hide.clone().map(sorted);
     let mut req = LayoutRequest::from(&req);
     let t = s.tree();
     // the layout echoes the view it drew, so the UI follows when it falls back
-    req.view = live_view(&t, req.view);
+    let view = live_view(&t, req.view);
+    // a level of a folder that is gone: the folder it falls back to is shown whole
+    let hide = hide.filter(|_| view == req.view);
+    req.view = view;
     let extras = s.extras(&t, &req);
     let rev = s.rev.load(Relaxed);
-    let buf = lock(&core.engine).layout(&t, &req, extras, rev);
-    let changes = t.changed_bytes();
+    let hits = lock(&s.hits).clone();
+    let buf =
+        lock(&core.engine).layout_level(&t, &req, hide.as_deref(), extras, rev, hits.as_deref());
+    let (changes, redated) = (t.changed_bytes(), t.redated_seq());
     drop(t);
-    s.record_shown(req, &buf, changes);
+    s.record_shown(req, hide, &buf, changes, redated);
     Ok(Response::new(buf))
+}
+
+/// Ids sorted and without repeats, as `hide` lists are used.
+fn sorted(mut ids: Vec<u32>) -> Vec<u32> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+// ---------------------------------------------------------------------------
+// Search
+
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResult {
+    /// Echoed in the header of layouts that show these hits.
+    id: u32,
+    /// Matching files and folders (what is in a matching folder not counted).
+    count: u64,
+    /// Their bytes, in the size mode searched.
+    bytes: u64,
+    ms: u32,
+}
+
+/// Runs the search box's query over the tree, on a worker thread. From now
+/// on layouts carry its hits. `None` when a newer search or a clear came in
+/// meanwhile (the window ignores it). An empty query clears the search.
+#[tauri::command]
+pub async fn search(
+    core: State<'_, Core>,
+    query: String,
+    size_mode: Mode,
+) -> Result<Option<SearchResult>, String> {
+    let s = core.current()?;
+    let q = match Query::parse(&query) {
+        Ok(Some(q)) => q,
+        Ok(None) => {
+            clear_search(&s);
+            return Ok(None);
+        }
+        Err(QueryError::BadSize(w)) => return Err(text::BAD_SIZE.get().replace("{}", &w)),
+    };
+    let id = s.search_seq.fetch_add(1, Relaxed).wrapping_add(1);
+    tauri::async_runtime::spawn_blocking(move || run_search(&s, &q, size_mode.into(), id))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn run_search(s: &Session, q: &Query, mode: SizeMode, id: u32) -> Option<SearchResult> {
+    let started = Instant::now();
+    let hits = {
+        let t = s.tree();
+        search::search(&t, q, mode, id, &|| s.search_seq.load(Relaxed) != id)?
+    };
+    let res = SearchResult {
+        id,
+        count: hits.count,
+        bytes: hits.bytes,
+        ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+    };
+    let mut g = lock(&s.hits);
+    // a clear or a newer search may have come in after the last look
+    if s.search_seq.load(Relaxed) != id {
+        return None;
+    }
+    *g = Some(Arc::new(hits));
+    Some(res)
+}
+
+fn clear_search(s: &Session) {
+    s.search_seq.fetch_add(1, Relaxed);
+    *lock(&s.hits) = None;
+}
+
+/// Closes the search: stops one that runs and frees its hits.
+#[tauri::command]
+pub fn search_clear(core: State<'_, Core>) {
+    if let Ok(s) = core.current() {
+        clear_search(&s);
+    }
 }
 
 /// The folder to show for a requested view: itself, or its nearest live
@@ -773,7 +957,7 @@ fn node_details(s: &Session, id: u32, mode: SizeMode) -> Option<Details> {
     if !valid(nid) {
         return None;
     }
-    let n = *t.node(nid);
+    let n = t.node(nid);
     let path = t.path(nid);
     let size = mode.of(&n);
     let share = if nid == NodeId::ROOT {
@@ -783,7 +967,7 @@ fn node_details(s: &Session, id: u32, mode: SizeMode) -> Option<Details> {
             1.0
         }
     } else {
-        size as f64 / mode.of(t.node(n.parent)).max(1) as f64
+        size as f64 / mode.of(&t.node(n.parent)).max(1) as f64
     };
     let (files, dirs) = if n.is_dir() {
         counts(s, &t, nid)
@@ -819,22 +1003,34 @@ fn node_details(s: &Session, id: u32, mode: SizeMode) -> Option<Details> {
     } else {
         t.name_lossy(nid)
     };
+    let cat = category::of_node(&t, nid);
+    // the tree keeps no times: ask the file system, without holding the tree
+    drop(t);
     Some(Details {
         id,
         kind: if n.is_dir() { "dir" } else { "file" },
         hint: hint_for(&name, &n),
         name,
+        modified: modified_ms(&path),
         path: path.to_string_lossy().into_owned(),
         size,
-        disk: n.size,
-        logical: n.logical,
+        disk: n.size(),
+        logical: n.logical(),
         share,
         files,
         dirs,
-        modified: mtime_to_unix_ms(n.mtime).map(|ms| ms as f64),
-        cat: category::of_node(&t, nid),
+        cat,
         flags,
         lock_reason,
+    })
+}
+
+/// Last write time of `path` (not following a link), in Unix milliseconds.
+fn modified_ms(path: &std::path::Path) -> Option<f64> {
+    let t = std::fs::symlink_metadata(path).ok()?.modified().ok()?;
+    Some(match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as f64,
+        Err(e) => -(e.duration().as_millis() as f64),
     })
 }
 
@@ -903,18 +1099,26 @@ pub async fn cat_stats(
     core: State<'_, Core>,
     view: u32,
     size_mode: Mode,
+    hide: Option<Vec<u32>>,
 ) -> Result<Vec<CatStat>, String> {
     let s = core.current()?;
-    Ok(cat_stats_of(&s, NodeId(view), size_mode.into()))
+    let hide = hide.map(sorted);
+    Ok(cat_stats_of(
+        &s,
+        NodeId(view),
+        size_mode.into(),
+        hide.as_deref(),
+    ))
 }
 
-/// Bytes per file category below `view`, largest first.
-fn cat_stats_of(s: &Session, view: NodeId, mode: SizeMode) -> Vec<CatStat> {
+/// Bytes per file category below `view` (in a level, below what it holds),
+/// largest first.
+fn cat_stats_of(s: &Session, view: NodeId, mode: SizeMode, hide: Option<&[u32]>) -> Vec<CatStat> {
     let t = s.tree();
     if view.index() >= t.len() || t.is_deleted(view) || !t.node(view).is_dir() {
         return Vec::new();
     }
-    let bytes = *totals(s, &t, view).bytes(mode);
+    let bytes = *level_totals(s, &t, view, hide).bytes(mode);
     let mut out: Vec<CatStat> = bytes
         .iter()
         .enumerate()
@@ -926,6 +1130,42 @@ fn cat_stats_of(s: &Session, view: NodeId, mode: SizeMode) -> Vec<CatStat> {
         .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.bytes));
     out
+}
+
+#[tauri::command]
+pub async fn age_stats(
+    core: State<'_, Core>,
+    view: u32,
+    size_mode: Mode,
+    hide: Option<Vec<u32>>,
+) -> Result<Vec<u64>, String> {
+    let s = core.current()?;
+    let hide = hide.map(sorted);
+    Ok(age_stats_of(
+        &s,
+        NodeId(view),
+        size_mode.into(),
+        hide.as_deref(),
+    ))
+}
+
+/// Bytes below `view` (in a level, below what it holds) per legend bin of
+/// [`tessera_core::age::bin`] (bin 0: files whose time is not known); empty
+/// when `view` is not a folder.
+fn age_stats_of(s: &Session, view: NodeId, mode: SizeMode, hide: Option<&[u32]>) -> Vec<u64> {
+    let t = s.tree();
+    if view.index() >= t.len() || t.is_deleted(view) || !t.node(view).is_dir() {
+        return Vec::new();
+    }
+    level_totals(s, &t, view, hide).age_bytes(mode).to_vec()
+}
+
+/// What is below `view`, or with `hide` below what a level of it holds.
+fn level_totals(s: &Session, t: &Tree, view: NodeId, hide: Option<&[u32]>) -> Totals {
+    match hide {
+        Some(h) => lock(&s.totals).get_except(t, view, h),
+        None => totals(s, t, view),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1011,6 +1251,65 @@ pub async fn reveal(core: State<'_, Core>, id: u32) -> Result<(), String> {
         t.path(NodeId(id))
     };
     open_in_explorer(&path)
+}
+
+/// Windows' own context menu for `ids` (all in one folder) at `x`, `y` (CSS
+/// px in the window), with Explorer's Shift-only verbs if `extended`. Resolves
+/// when the menu closes; "delete" is left to the WebView (see [`shell_menu`]).
+#[tauri::command]
+pub async fn shell_menu(
+    app: AppHandle,
+    core: State<'_, Core>,
+    ids: Vec<u32>,
+    x: f64,
+    y: f64,
+    extended: bool,
+) -> Result<shell_menu::Action, String> {
+    let s = core.current()?;
+    let paths = menu_paths(&s, &ids)?;
+    if paths.is_empty() {
+        return Ok(shell_menu::Action::None);
+    }
+    let window = app
+        .get_webview_window("main")
+        .ok_or("main window missing")?;
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let req = shell_menu::Request {
+        paths,
+        x: (x * scale).round() as i32,
+        y: (y * scale).round() as i32,
+        extended,
+        owner: core.owner_hwnd.load(Relaxed),
+    };
+    // the menu runs on the window's thread and blocks it until it closes
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = tx.send(shell_menu::show(req));
+    })
+    .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+}
+
+/// The paths of live items that share one folder, as the shell menu needs them.
+fn menu_paths(s: &Session, ids: &[u32]) -> Result<Vec<PathBuf>, String> {
+    let t = s.tree();
+    let mut folder = None;
+    let mut paths = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let n = NodeId(id);
+        if id as usize >= t.len() || t.is_deleted(n) {
+            return Err(text::NO_ITEM.get().into());
+        }
+        let parent = t.node(n).parent;
+        if *folder.get_or_insert(parent) != parent {
+            return Err(text::MIXED_FOLDERS.get().into());
+        }
+        paths.push(t.path(n));
+    }
+    Ok(paths)
 }
 
 #[cfg(windows)]
@@ -1100,30 +1399,38 @@ mod tests {
     #[test]
     fn layout_request_parses_the_contract() {
         let r: LayoutReq = serde_json::from_str(
-            r#"{"view":0,"width":800,"height":600,"sizeMode":"logical","style":{"outer":6,"pad":3,"gap":2,"header":21,"minHeaderW":60,"minArea":110,"recurse":60,"openShare":0.0025,"maxDepth":14,"maxPerDir":400,"labelMinW":44,"labelMinH":20}}"#,
+            r#"{"view":0,"width":800,"height":600,"sizeMode":"logical","style":{"outer":6,"pad":3,"gap":2,"header":21,"minHeaderW":60,"minArea":110,"minSide":24,"minWidth":44,"recurse":60,"openShare":0.0025,"maxDepth":14,"maxPerDir":400,"labelMinW":44,"labelMinH":20}}"#,
         )
         .unwrap();
         let q = LayoutRequest::from(&r);
         assert_eq!(q.size_mode, SizeMode::Logical);
         assert_eq!(q.style, LayoutStyle::default());
+        // the band look's minimum height and size fit
+        let r: LayoutReq = serde_json::from_str(
+            r#"{"view":0,"width":800,"height":600,"sizeMode":"disk","style":{"outer":6,"pad":5,"gap":2,"header":24,"minHeaderW":60,"minArea":110,"minSide":24,"minWidth":44,"minHeight":33,"sizeFit":{"digit":6.9,"dot":3,"space":3.3,"units":[32,13.7,17.2,15.1,13.3],"inset":16,"height":45},"recurse":60,"openShare":0.0025,"maxDepth":14,"maxPerDir":400,"labelMinW":44,"labelMinH":20}}"#,
+        )
+        .unwrap();
+        let q = LayoutRequest::from(&r);
+        assert_eq!(q.style.min_height, 33.0);
+        let f = q.style.size_fit.unwrap();
+        assert_eq!((f.units[3], f.height), (15.1, 45.0));
     }
 
     /// C:\ with Users\me\{a.mp4, b.ts (TypeScript), Docs\c.pdf} and pagefile.sys
     fn sample() -> Session {
         let mut t = Tree::new(b"C:\\");
-        let users = t.add_child(NodeId::ROOT, b"Users", 0, 0, NodeFlags::DIR, 0);
-        let me = t.add_child(users, b"me", 0, 0, NodeFlags::DIR, 0);
-        t.add_child(me, b"a.mp4", 4096 * 100, 400_000, NodeFlags::NONE, 0);
-        t.add_child(me, b"b.ts", 4096, 900, NodeFlags::NONE, 0);
-        let docs = t.add_child(me, b"Docs", 0, 0, NodeFlags::DIR, 0);
-        t.add_child(docs, b"c.pdf", 8192, 8000, NodeFlags::NONE, 0);
+        let users = t.add_child(NodeId::ROOT, b"Users", 0, 0, NodeFlags::DIR);
+        let me = t.add_child(users, b"me", 0, 0, NodeFlags::DIR);
+        t.add_child(me, b"a.mp4", 4096 * 100, 400_000, NodeFlags::NONE);
+        t.add_child(me, b"b.ts", 4096, 900, NodeFlags::NONE);
+        let docs = t.add_child(me, b"Docs", 0, 0, NodeFlags::DIR);
+        t.add_child(docs, b"c.pdf", 8192, 8000, NodeFlags::NONE);
         t.add_child(
             NodeId::ROOT,
             b"pagefile.sys",
             4096 * 1000,
             4096 * 1000,
             NodeFlags::NONE,
-            0,
         );
         let vol = volumes::Volume {
             root: "C:\\".into(),
@@ -1179,7 +1486,7 @@ mod tests {
     #[test]
     fn categories_below_a_view() {
         let s = sample();
-        let stats = cat_stats_of(&s, NodeId::ROOT, SizeMode::Disk);
+        let stats = cat_stats_of(&s, NodeId::ROOT, SizeMode::Disk, None);
         let cats: Vec<u8> = stats.iter().map(|c| c.cat).collect();
         assert_eq!(
             cats,
@@ -1191,7 +1498,36 @@ mod tests {
             ]
         );
         let me = id_of(&s, &[b"Users", b"me"]);
-        assert_eq!(cat_stats_of(&s, me, SizeMode::Disk).len(), 3);
+        assert_eq!(cat_stats_of(&s, me, SizeMode::Disk, None).len(), 3);
+        // a level of me without a.mp4 (the list need not be sorted)
+        let a = id_of(&s, &[b"Users", b"me", b"a.mp4"]);
+        let docs = id_of(&s, &[b"Users", b"me", b"Docs"]);
+        let hide = sorted(vec![docs.0, a.0, a.0]);
+        let cats: Vec<u8> = cat_stats_of(&s, me, SizeMode::Disk, Some(&hide[..1]))
+            .iter()
+            .map(|c| c.cat)
+            .collect();
+        assert_eq!(cats, [category::DOC, category::DEV]);
+        let only = cat_stats_of(&s, me, SizeMode::Disk, Some(&hide));
+        assert_eq!((only.len(), only[0].cat), (1, category::DEV));
+    }
+
+    #[test]
+    fn ages_below_a_view() {
+        use tessera_core::age;
+        let s = sample();
+        let me = id_of(&s, &[b"Users", b"me"]);
+        let a = id_of(&s, &[b"Users", b"me", b"a.mp4"]);
+        let year_ago = age::now_filetime() - 400 * 864_000_000_000;
+        assert!(s.tree.write().unwrap().set_modified(a, year_ago));
+        let bins = age_stats_of(&s, me, SizeMode::Logical, None);
+        assert_eq!(bins.len(), age::BINS);
+        let old = age::bin(age::byte_of_days(400.0));
+        assert_eq!(bins[old], 400_000);
+        assert_eq!(bins[0], 900 + 8000, "b.ts and c.pdf have no time");
+        assert_eq!(bins.iter().sum::<u64>(), 400_000 + 900 + 8000);
+        assert!(age_stats_of(&s, a, SizeMode::Disk, None).is_empty());
+        assert!(age_stats_of(&s, NodeId(9999), SizeMode::Disk, None).is_empty());
     }
 
     #[test]
@@ -1203,6 +1539,39 @@ mod tests {
         // Users holds only "me", so it is folded away (rule 4)
         assert_eq!(names, ["C:", "me", "Docs"]);
         assert_eq!(n.up, Some(id_of(&s, &[b"Users", b"me"]).0));
+    }
+
+    #[test]
+    fn search_hits_reach_the_layout_until_cleared() {
+        let s = sample();
+        let q = Query::parse(".mp4 .pdf").unwrap().unwrap();
+        let id = s.search_seq.fetch_add(1, Relaxed) + 1;
+        let r = run_search(&s, &q, SizeMode::Disk, id).unwrap();
+        assert_eq!((r.id, r.count, r.bytes), (id, 2, 4096 * 100 + 8192));
+        let draw = |s: &Session, view: NodeId| {
+            let req = LayoutRequest::new(view, 800.0, 600.0);
+            let hits = lock(&s.hits).clone();
+            let t = s.tree();
+            let buf =
+                LayoutEngine::new().layout_with(&t, &req, s.extras(&t, &req), 1, hits.as_deref());
+            layout::decode(&buf).unwrap()
+        };
+        // (at the root, free space leaves Users too small to open)
+        let me = id_of(&s, &[b"Users", b"me"]);
+        let d = draw(&s, me);
+        assert_eq!(d.search, id);
+        let mp4 = id_of(&s, &[b"Users", b"me", b"a.mp4"]);
+        assert!(d.records.iter().any(|r| r.id == mp4.0 && r.hit == 255));
+        // a closed folder is lit by the share of its bytes that matched
+        let users = id_of(&s, &[b"Users"]);
+        let top = draw(&s, NodeId::ROOT);
+        let u = top.records.iter().find(|r| r.id == users.0).unwrap();
+        assert!(u.hit > 200 && u.hit < 255, "{u:?}");
+        // a newer search wins over one that finishes late
+        let stale = s.search_seq.load(Relaxed);
+        clear_search(&s);
+        assert!(run_search(&s, &q, SizeMode::Disk, stale).is_none());
+        assert_eq!(draw(&s, me).search, 0);
     }
 
     #[test]
@@ -1219,6 +1588,28 @@ mod tests {
         assert!(t.mark_deleted(me));
         assert_eq!(live_view(&t, docs), id_of_root_child(&t, b"Users"));
         assert_eq!(live_view(&t, NodeId(9999)), NodeId::ROOT);
+    }
+
+    #[test]
+    fn shell_menu_items_share_a_folder() {
+        let s = sample();
+        let a = id_of(&s, &[b"Users", b"me", b"a.mp4"]);
+        let b = id_of(&s, &[b"Users", b"me", b"b.ts"]);
+        let c = id_of(&s, &[b"Users", b"me", b"Docs", b"c.pdf"]);
+        let paths = menu_paths(&s, &[a.0, b.0]).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[1].ends_with("b.ts"), "{:?}", paths[1]);
+        assert_eq!(menu_paths(&s, &[0]).unwrap(), [PathBuf::from("C:\\")]);
+        assert_eq!(
+            menu_paths(&s, &[a.0, c.0]).unwrap_err(),
+            text::MIXED_FOLDERS.get()
+        );
+        assert_eq!(menu_paths(&s, &[9999]).unwrap_err(), text::NO_ITEM.get());
+        s.tree.write().unwrap().mark_deleted(b);
+        assert_eq!(
+            menu_paths(&s, &[a.0, b.0]).unwrap_err(),
+            text::NO_ITEM.get()
+        );
     }
 
     fn id_of_root_child(t: &Tree, name: &[u8]) -> NodeId {

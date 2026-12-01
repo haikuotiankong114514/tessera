@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 use tessera_core::{
-    NodeId, SharedTree, Tree,
+    NodeFlags, NodeId, SharedTree, Tree,
     layout::{self, LayoutEngine, LayoutRequest, RootExtras, SizeMode},
     scan::{self, ScanOptions, ScanProgress},
     totals::TotalsCache,
@@ -183,7 +183,7 @@ pub unsafe extern "C" fn ts_status(h: *const std::ffi::c_void) -> Buffer {
         None
     };
     Buffer::json(
-        json!({ "files":totals.map_or(p.files,|v|v.files), "dirs":totals.map_or(p.dirs,|v|v.dirs), "scanned":n.size, "logical":n.logical,
+        json!({ "files":totals.map_or(p.files,|v|v.files), "dirs":totals.map_or(p.dirs,|v|v.dirs), "scanned":n.size(), "logical":n.logical(),
         "errors":p.inaccessible, "nodes":t.len(), "treeBytes":if done { t.memory().total() } else { 0 }, "elapsedMs":if done { s.elapsed.load(Relaxed) } else { s.started.elapsed().as_millis() as u64 },
         "done":s.done.load(std::sync::atomic::Ordering::Acquire), "rev":s.rev.load(Relaxed),
         "error":*s.error.lock().unwrap_or_else(|e| e.into_inner()),
@@ -245,7 +245,17 @@ pub unsafe extern "C" fn ts_tile_name(h: *const std::ffi::c_void, id: u32) -> Bu
     Buffer::new(t.name_lossy(id).into_bytes())
 }
 
-fn details(s: &Session, id: NodeId) -> Value {
+fn modified_ms(path: &Path, identity: Option<(i32, u64)>) -> Option<i64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if identity != Some((meta.dev() as i32, meta.ino())) {
+        return None;
+    }
+    meta.mtime()
+        .checked_mul(1_000)?
+        .checked_add(meta.mtime_nsec() / 1_000_000)
+}
+
+fn details(s: &Session, id: NodeId, include_modified: bool) -> Value {
     let Ok(_policy) = scan::darwin::NoMaterialize::new() else {
         return Value::Null;
     };
@@ -253,7 +263,7 @@ fn details(s: &Session, id: NodeId) -> Value {
     if id.index() >= t.len() || t.is_deleted(id) {
         return Value::Null;
     }
-    let n = *t.node(id);
+    let n = t.node(id);
     let path = t.path(id);
     let name = t.name_lossy(id);
     let display = t.path_lossy(id);
@@ -270,9 +280,15 @@ fn details(s: &Session, id: NodeId) -> Value {
     };
     drop(t);
     let protection = scan::darwin::lock_reason(&path);
+    // The packed tree stores an age band. Read the precise date on demand
+    // for the inspector while the no-materialization policy is still active.
+    let modified = include_modified
+        .then(|| modified_ms(&path, identity))
+        .flatten();
+    let flags = n.flags.0 & !NodeFlags::NAME_CAT.0;
     json!({ "id":id.0, "name":name, "path":display, "pathBytes":path.as_os_str().as_bytes(),
-        "disk":n.size, "logical":n.logical, "dir":n.is_dir(), "flags":n.flags.0,
-        "modified":tessera_core::tree::mtime_to_unix_ms(n.mtime), "lockReason":protection,
+        "disk":n.size(), "logical":n.logical(), "dir":n.is_dir(), "flags":flags,
+        "modified":modified, "lockReason":protection,
         "files":totals.map_or(1,|v|v.files), "dirs":totals.map_or(0,|v|v.dirs),
         "parent":if id == NodeId::ROOT { None } else { Some(n.parent.0) }, "identity":identity.map(|(dev,ino)|json!({"device":dev,"inode":ino})) })
 }
@@ -280,7 +296,7 @@ fn details(s: &Session, id: NodeId) -> Value {
 /// `h` is null or a live handle returned by `ts_create`, not concurrently released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ts_details(h: *const std::ffi::c_void, id: u32) -> Buffer {
-    Buffer::json(unsafe { session(h.cast()) }.map_or(Value::Null, |s| details(s, NodeId(id))))
+    Buffer::json(unsafe { session(h.cast()) }.map_or(Value::Null, |s| details(s, NodeId(id), true)))
 }
 /// # Safety
 /// `h` is null or a live handle returned by `ts_create`, not concurrently released.
@@ -313,14 +329,15 @@ pub unsafe extern "C" fn ts_children(
             return Buffer::json(json!([]));
         }
         let mut ids = t.children(NodeId(id)).collect::<Vec<_>>();
-        ids.sort_unstable_by_key(|&id| std::cmp::Reverse(mode(logical).of(t.node(id))));
+        let mode = mode(logical);
+        ids.sort_unstable_by_key(|&id| std::cmp::Reverse(mode.of(&t.node(id))));
         ids.into_iter()
             .skip(offset as usize)
             .take(100)
             .collect::<Vec<_>>()
     };
     Buffer::json(Value::Array(
-        ids.into_iter().map(|id| details(s, id)).collect(),
+        ids.into_iter().map(|id| details(s, id, false)).collect(),
     ))
 }
 /// # Safety
@@ -359,7 +376,10 @@ pub unsafe extern "C" fn ts_validate(h: *const std::ffi::c_void, id: u32) -> Buf
     if !s.done.load(std::sync::atomic::Ordering::Acquire) {
         return Buffer::json(json!({"error":"scanning"}));
     }
-    let value = details(s, NodeId(id));
+    let Ok(_policy) = scan::darwin::NoMaterialize::new() else {
+        return Buffer::json(json!({"error":"staleTarget"}));
+    };
+    let value = details(s, NodeId(id), false);
     let Some(bytes) = value["pathBytes"].as_array() else {
         return Buffer::json(json!({"error":"staleTarget"}));
     };
