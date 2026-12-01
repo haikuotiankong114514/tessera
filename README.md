@@ -4,7 +4,7 @@ A macOS disk space analyzer based on [Tessera by 4zuma](https://github.com/4zuma
 
 ## Try the developer build
 
-Tessera targets **macOS 14 or later** on **Apple Silicon and Intel**. The macOS CI workflow builds a Universal developer DMG. Sign in to GitHub, open a successful run, and download **Tessera-macOS-developer** from its Artifacts section. Developer builds use ad hoc signing. Developer ID signing, notarization, and foreground acceptance are pending for a public beta. [macOS builds](https://github.com/haikuotiankong114514/tessera/actions/workflows/macos.yml)
+Tessera targets **macOS 14 or later** on **Apple Silicon and Intel**. The macOS CI workflow builds a Universal developer DMG. Sign in to GitHub, open a successful run, and download **Tessera-macOS-developer** from its Artifacts section. Developer builds use ad hoc signing. Developer ID signing, notarization, and foreground acceptance are pending for a public beta. [macOS builds](https://github.com/haikuotiankong114514/tessera/releases/latest)
 
 ## Using Tessera
 
