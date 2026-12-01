@@ -6,7 +6,7 @@
 <key>LSMinimumSystemVersion</key><string>14.0</string><key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>icon.png</string><key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleLocalizations</key><array><string>en</string><string>zh_CN</string></array>
-<key>NSAppleEventsUsageDescription</key><string>Tessera asks Finder to empty your Trash only when you choose Empty Trash.</string>
+<key>NSAppleEventsUsageDescription</key><string>Allow Tessera to use Finder when you confirm Empty Trash in Tessera.</string>
 <key>NSDesktopFolderUsageDescription</key><string>Tessera reads file names and sizes to analyze the folder you selected.</string>
 <key>NSDocumentsFolderUsageDescription</key><string>Tessera reads file names and sizes to analyze the folder you selected.</string>
 <key>NSDownloadsFolderUsageDescription</key><string>Tessera reads file names and sizes to analyze the folder you selected.</string>

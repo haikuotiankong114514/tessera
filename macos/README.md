@@ -57,9 +57,11 @@ window and Instruments for frame pacing and input latency.
 The map's allocated and logical totals describe enumerated files. APFS clones,
 snapshots, shared capacity and unreadable directories can make these totals
 mismatch volume usage; the inspector shows capacity separately. Scanning works
-without Full Disk Access where macOS permits access. The permission help is
-available from the Help menu. Finder automation is requested only when the user
-explicitly confirms Empty Trash, which affects the entire user's Trash.
+without Full Disk Access for selected folders. Scan and Cleanup Permissions
+checks the requested scan location before starting. Open it again from Help
+to add locations or authorize Finder. Setup requests Finder automation only
+when you choose to authorize it. Empty Trash has a separate confirmation and
+affects the entire user's Trash.
 
 Touch Bar defaults change for choosing a location, scanning, browsing and
 selection. All actions also exist in the window or menu. Do not consider the
