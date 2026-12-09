@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreServices
 import Darwin
 import Foundation
 
@@ -118,12 +119,71 @@ struct RenderStatus: Decodable {
   let busy: Bool
 }
 
+enum ScanAccessScope: String {
+  case folders, fullDisk
+}
+
+struct ScanPermissionLocation: Identifiable {
+  let name: String
+  let url: URL
+  var id: URL { url }
+}
+
+enum FolderAccessStatus {
+  case unchecked, requesting, allowed, denied, unavailable
+
+  static func request(_ url: URL) -> FolderAccessStatus {
+    let policy = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+    guard policy >= 0, setiopolicy_np(
+      IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD,
+      IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0
+    else { return .unavailable }
+    defer {
+      _ = setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, policy)
+    }
+    let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    guard fd >= 0 else {
+      return errno == EPERM || errno == EACCES ? .denied : .unavailable
+    }
+    Darwin.close(fd)
+    return .allowed
+  }
+}
+
+enum FinderAccess {
+  case unchecked, needsConsent, allowed, denied, unavailable
+
+  static func check(prompt: Bool) -> FinderAccess {
+    let descriptor = NSAppleEventDescriptor(bundleIdentifier: "com.apple.finder")
+    guard let target = descriptor.aeDesc else { return .unavailable }
+    let result = withExtendedLifetime(descriptor) {
+      AEDeterminePermissionToAutomateTarget(
+        target, AEEventClass(typeWildCard), AEEventID(typeWildCard), prompt)
+    }
+    switch Int(result) {
+    case Int(noErr): return .allowed
+    case errAEEventWouldRequireUserConsent: return .needsConsent
+    case errAEEventNotPermitted: return .denied
+    default: return .unavailable
+    }
+  }
+}
+
 @MainActor final class Store: NSObject, ObservableObject {
   @Published var showRenderStatus = false
   @Published var renderStatus: RenderStatus?
   @Published var accessSetupPresented = false
-  @Published var accessSetupBusy = false
-  @Published var grantedFolderCount = 0
+  @Published private(set) var accessSetupBusy = false
+  @Published var accessScope: ScanAccessScope = .folders
+  @Published private(set) var grantedFolders: [URL] = []
+  @Published private(set) var pendingScan: URL?
+  @Published private(set) var fullDiskAccess: Bool?
+  @Published private(set) var finderAccess: FinderAccess = .unchecked
+  @Published private(set) var skipFinderAccess = false
+  @Published private(set) var accessSetupNotice: String?
+  @Published private var folderAccessResults: [URL: FolderAccessStatus] = [:]
+  @Published private var requestingFolder: URL?
+  @Published private var mountedPermissionLocations: [ScanPermissionLocation] = []
   @Published var root: URL?
   @Published var status = ScanStatus()
   @Published var generation: UInt32 = 0
@@ -180,10 +240,86 @@ struct RenderStatus: Decodable {
   var canUndo: Bool { !undoBatches.isEmpty && !operation && !isScanning }
   private let requireAccessSetup: Bool
   private let preferences: UserDefaults
-  private var pendingScan: URL?
-  private var grantedFolders: [URL] = []
-  private static let accessSetupKey = "tessera.accessSetupCompleted.v1"
+  private var pendingScanForce = false
+  private static let accessScopeKey = "tessera.scanAccessScope.v2"
+  private static let fullDiskSetupPendingKey = "tessera.fullDiskSetupPending.v2"
+  private static let skipFinderAccessKey = "tessera.skipFinderAccess.v2"
   private static let folderBookmarksKey = "tessera.grantedFolders.v1"
+
+  private var savedAccessScope: ScanAccessScope? {
+    preferences.string(forKey: Self.accessScopeKey).flatMap(ScanAccessScope.init(rawValue:))
+  }
+
+  var canCancelAccessSetup: Bool { savedAccessScope != nil && !accessSetupBusy }
+  var scanAccessReady: Bool {
+    if let pendingScan { return hasScanAccess(pendingScan, scope: accessScope) }
+    return accessScope == .fullDisk ? fullDiskAccess == true : !grantedFolders.isEmpty
+  }
+  var canFinishAccessSetup: Bool {
+    !accessSetupBusy && scanAccessReady && (finderAccess == .allowed || skipFinderAccess)
+  }
+
+  private var commonScanPermissionLocations: [ScanPermissionLocation] {
+    let fm = FileManager.default
+    let standard: [(FileManager.SearchPathDirectory, String)] = [
+      (.desktopDirectory, tr("Desktop", "桌面")),
+      (.documentDirectory, tr("Documents", "文稿")),
+      (.downloadsDirectory, tr("Downloads", "下载")),
+      (.picturesDirectory, tr("Pictures", "图片")),
+      (.moviesDirectory, tr("Movies", "影片")),
+      (.musicDirectory, tr("Music", "音乐")),
+    ]
+    let folders = standard.compactMap { directory, name in
+      fm.urls(for: directory, in: .userDomainMask).first.map {
+        ScanPermissionLocation(name: name, url: $0)
+      }
+    }
+    let iCloud = ScanPermissionLocation(name: tr("iCloud Drive", "iCloud 云盘"),
+      url: fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs"))
+    return folders + [iCloud]
+  }
+
+  var scanPermissionLocations: [ScanPermissionLocation] {
+    accessScope == .folders
+      ? commonScanPermissionLocations + mountedPermissionLocations : mountedPermissionLocations
+  }
+
+  var grantedScanLocations: [ScanPermissionLocation] {
+    let named = commonScanPermissionLocations + mountedPermissionLocations
+    return grantedFolders.map { url in
+      let name = named.first { $0.url.standardizedFileURL.path == url.path }?.name
+      return ScanPermissionLocation(name: name ?? url.lastPathComponent, url: url)
+    }
+  }
+
+  func folderAccessStatus(_ url: URL) -> FolderAccessStatus {
+    if requestingFolder == url { return .requesting }
+    if hasScanAccess(url.standardizedFileURL, scope: .folders) { return .allowed }
+    return folderAccessResults[url] ?? .unchecked
+  }
+
+  func requestFolderAccess(_ urls: [URL]) {
+    guard !accessSetupBusy else { return }
+    let remaining = urls.filter { folderAccessStatus($0) != .allowed }
+    guard !remaining.isEmpty else { return }
+    accessSetupBusy = true
+    Task { [weak self] in
+      guard let self else { return }
+      for url in remaining {
+        self.requestingFolder = url
+        let result = await withCheckedContinuation { continuation in
+          self.worker.async {
+            // Opening a protected directory asks macOS for consent without scanning it.
+            continuation.resume(returning: FolderAccessStatus.request(url))
+          }
+        }
+        self.folderAccessResults[url] = result
+        if result == .allowed { self.rememberFolderAccess([url]) }
+      }
+      self.requestingFolder = nil
+      self.accessSetupBusy = false
+    }
+  }
 
   init(requireAccessSetup: Bool = false, preferences: UserDefaults = .standard) {
     self.requireAccessSetup = requireAccessSetup
@@ -191,7 +327,10 @@ struct RenderStatus: Decodable {
     super.init()
     if requireAccessSetup {
       restoreFolderAccess()
-      accessSetupPresented = !preferences.bool(forKey: Self.accessSetupKey)
+      let resumingFullDiskSetup = preferences.bool(forKey: Self.fullDiskSetupPendingKey)
+      accessScope = resumingFullDiskSetup ? .fullDisk : savedAccessScope ?? .folders
+      skipFinderAccess = preferences.bool(forKey: Self.skipFinderAccessKey)
+      accessSetupPresented = resumingFullDiskSetup || savedAccessScope == nil
     }
     reloadVolumes()
     NotificationCenter.default.addObserver(
@@ -228,6 +367,7 @@ struct RenderStatus: Decodable {
         self?.active = true
         self?.changed()
         self?.flushDirty()
+        self?.refreshAccessSetup()
       }
     }
     NotificationCenter.default.addObserver(
@@ -240,21 +380,27 @@ struct RenderStatus: Decodable {
     }
   }
   func reloadVolumes() {
-    let keys: [URLResourceKey] = [
-      .volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeIsBrowsableKey,
-      .volumeIsLocalKey,
-    ]
+    let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsBrowsableKey, .volumeIsLocalKey]
     let urls =
       FileManager.default.mountedVolumeURLs(
         includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
-    volumes = urls.compactMap { url in
-      guard let v = try? url.resourceValues(forKeys: Set(keys)), v.volumeIsBrowsable != false,
-        v.volumeIsLocal != false
-      else { return nil }
-      return Volume(
-        url: url, name: v.volumeName ?? url.lastPathComponent,
-        capacity: Int64(v.volumeTotalCapacity ?? 0), free: Int64(v.volumeAvailableCapacity ?? 0))
+    var local = [Volume]()
+    var mounted = [ScanPermissionLocation]()
+    for url in urls {
+      guard let v = try? url.resourceValues(forKeys: Set(keys)), v.volumeIsBrowsable != false
+      else { continue }
+      let name = v.volumeName ?? url.lastPathComponent
+      if v.volumeIsLocal == false || url.pathComponents.dropFirst().first == "Volumes" {
+        mounted.append(ScanPermissionLocation(name: name, url: url))
+      }
+      guard v.volumeIsLocal != false else { continue }
+      let space = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey])
+      local.append(Volume(
+        url: url, name: name, capacity: Int64(space?.volumeTotalCapacity ?? 0),
+        free: Int64(space?.volumeAvailableCapacity ?? 0)))
     }
+    mountedPermissionLocations = mounted
+    volumes = local
   }
   func choose() {
     let panel = NSOpenPanel()
@@ -264,8 +410,9 @@ struct RenderStatus: Decodable {
     panel.prompt = tr("Scan", "扫描")
     panel.message = tr("Choose a disk or folder to analyze.", "选择要分析的磁盘或文件夹。")
     panel.begin { [weak self] response in
-      guard response == .OK, let url = panel.url else { return }
-      self?.start(url)
+      guard let self, response == .OK, let url = panel.url else { return }
+      if self.requireAccessSetup { self.rememberFolderAccess([url]) }
+      self.start(url)
     }
   }
   private func discardCache() {
@@ -328,12 +475,32 @@ struct RenderStatus: Decodable {
 
   func start(_ url: URL, force: Bool = false) {
     guard !operation else { return }
-    if requireAccessSetup && !preferences.bool(forKey: Self.accessSetupKey) {
-      pendingScan = url
-      accessSetupPresented = true
-      return
-    }
     let location = url.standardizedFileURL.resolvingSymlinksInPath()
+    if requireAccessSetup {
+      if savedAccessScope == .fullDisk && fullDiskAccess == nil && !accessSetupPresented {
+        pendingScan = location
+        pendingScanForce = force
+        guard !accessSetupBusy else { return }
+        accessSetupBusy = true
+        worker.async { [weak self] in
+          let access = Self.checkFullDiskAccess()
+          DispatchQueue.main.async {
+            guard let self else { return }
+            self.accessSetupBusy = false
+            self.fullDiskAccess = access
+            self.startPendingScan()
+          }
+        }
+        return
+      }
+      if accessSetupPresented || savedAccessScope.map({ hasScanAccess(location, scope: $0) }) != true {
+        pendingScan = location
+        pendingScanForce = force
+        if location.path == "/" { accessScope = .fullDisk }
+        openAccessSetup()
+        return
+      }
+    }
     guard force || location != root else { return }
     let restored = force ? nil : takeCache(for: location)
     if force && cachedScan?.root == location { discardCache() }
@@ -453,6 +620,7 @@ struct RenderStatus: Decodable {
   }
   func rescan() { if let root { start(root, force: true) } }
   func close() {
+    cancelPendingScan()
     generation &+= 1
     discardCache()
     timer?.invalidate()
@@ -631,14 +799,107 @@ struct RenderStatus: Decodable {
       }
     }
   }
-  func finishAccessSetup() {
-    guard !accessSetupBusy else { return }
-    preferences.set(true, forKey: Self.accessSetupKey)
+  func openAccessSetup() {
+    accessSetupPresented = true
+    refreshAccessSetup()
+  }
+
+  func cancelAccessSetup() {
+    guard canCancelAccessSetup else { return }
+    cancelPendingScan()
+    accessScope = savedAccessScope ?? .folders
+    skipFinderAccess = preferences.bool(forKey: Self.skipFinderAccessKey)
+    preferences.removeObject(forKey: Self.fullDiskSetupPendingKey)
+    accessSetupNotice = nil
     accessSetupPresented = false
-    if let pending = pendingScan {
-      pendingScan = nil
-      start(pending)
+  }
+
+  func cancelPendingScan() {
+    pendingScan = nil
+    pendingScanForce = false
+  }
+
+  func finishAccessSetup() {
+    guard canFinishAccessSetup else { return }
+    preferences.set(accessScope.rawValue, forKey: Self.accessScopeKey)
+    preferences.set(skipFinderAccess, forKey: Self.skipFinderAccessKey)
+    preferences.removeObject(forKey: Self.fullDiskSetupPendingKey)
+    accessSetupNotice = nil
+    accessSetupPresented = false
+    startPendingScan()
+  }
+
+  private func startPendingScan() {
+    guard let pending = pendingScan else { return }
+    let force = pendingScanForce
+    pendingScan = nil
+    pendingScanForce = false
+    start(pending, force: force)
+  }
+
+  private func hasScanAccess(_ url: URL, scope: ScanAccessScope) -> Bool {
+    let components = url.pathComponents
+    if scope == .fullDisk {
+      guard fullDiskAccess == true else { return false }
+      if components.dropFirst().first != "Volumes",
+        !mountedPermissionLocations.contains(where: { components.starts(with: $0.url.pathComponents) })
+      { return true }
     }
+    return grantedFolders.contains { components.starts(with: $0.pathComponents) }
+  }
+
+  nonisolated private static func checkFullDiskAccess() -> Bool {
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let probes = [
+      "Library/Application Support/com.apple.TCC/TCC.db",
+      "Library/Mail", "Library/Messages", "Library/Safari",
+    ]
+    var openedProtectedPath = false
+    for path in probes {
+      // Opening the descriptor checks access without reading protected data.
+      let fd = open(home.appendingPathComponent(path).path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+      if fd >= 0 {
+        Darwin.close(fd)
+        openedProtectedPath = true
+      } else if errno != ENOENT {
+        return false
+      }
+    }
+    return openedProtectedPath
+  }
+
+  func refreshAccessSetup() {
+    guard accessSetupPresented, !accessSetupBusy else { return }
+    let checkDisk = accessScope == .fullDisk
+    accessSetupBusy = true
+    worker.async { [weak self] in
+      let disk = checkDisk ? Self.checkFullDiskAccess() : nil
+      let finder = FinderAccess.check(prompt: false)
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.accessSetupBusy = false
+        if let disk { self.fullDiskAccess = disk }
+        self.finderAccess = finder
+      }
+    }
+  }
+
+  func requestFinderAccess() {
+    guard !accessSetupBusy else { return }
+    skipFinderAccess = false
+    accessSetupBusy = true
+    worker.async { [weak self] in
+      let finder = FinderAccess.check(prompt: true)
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.accessSetupBusy = false
+        self.finderAccess = finder
+      }
+    }
+  }
+
+  func omitFinderAccess() {
+    skipFinderAccess = true
   }
 
   func selectAccessibleFolders() {
@@ -646,55 +907,81 @@ struct RenderStatus: Decodable {
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
     panel.allowsMultipleSelection = true
-    panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+    panel.directoryURL = pendingScan ?? FileManager.default.homeDirectoryForCurrentUser
     panel.prompt = tr("Allow Selected Folders", "允许所选文件夹")
     panel.message = tr(
-      "Select the folders you want to analyze. You can select Documents, Downloads, Desktop and Pictures together.",
-      "选择需要分析的文件夹，可同时选中文稿、下载、桌面和图片。")
+      "Select the folders or external volumes you want to scan.",
+      "选择要扫描的文件夹或外置卷，可多选。")
     accessSetupBusy = true
     panel.begin { [weak self] response in
       guard let self else { return }
       self.accessSetupBusy = false
       guard response == .OK else { return }
-      var bookmarks = self.preferences.array(forKey: Self.folderBookmarksKey) as? [Data] ?? []
-      for url in panel.urls where !self.grantedFolders.contains(url) {
-        _ = url.startAccessingSecurityScopedResource()
-        self.grantedFolders.append(url)
-        do {
-          bookmarks.append(
-            try url.bookmarkData(
-              options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil))
-        } catch {
-          self.notice = tr(
-            "Folder access is available for this session. Select it again if macOS asks after restarting.",
-            "当前会话已允许访问。重启后若系统询问，请重新选择该文件夹。")
-        }
-      }
-      self.preferences.set(bookmarks, forKey: Self.folderBookmarksKey)
-      self.grantedFolderCount = self.grantedFolders.count
+      self.rememberFolderAccess(panel.urls)
     }
+  }
+
+  func rememberFolderAccess(_ urls: [URL]) {
+    accessSetupNotice = nil
+    var bookmarks = preferences.array(forKey: Self.folderBookmarksKey) as? [Data] ?? []
+    for url in urls {
+      let location = url.standardizedFileURL.resolvingSymlinksInPath()
+      if location.path == "/" {
+        accessSetupNotice = tr(
+          "Choose Full Disk Access to scan the startup disk.", "扫描启动磁盘请选择完全磁盘访问权限。")
+        continue
+      }
+      guard !hasScanAccess(location, scope: .folders) else { continue }
+      _ = url.startAccessingSecurityScopedResource()
+      grantedFolders.append(location)
+      do {
+        bookmarks.append(
+          try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+      } catch {
+        accessSetupNotice = tr(
+          "This folder is available for this session. Select it again after reopening Tessera.",
+          "该文件夹在当前会话可用，重开 Tessera 后请再次选择。")
+      }
+    }
+    preferences.set(bookmarks, forKey: Self.folderBookmarksKey)
   }
 
   private func restoreFolderAccess() {
     for bookmark in preferences.array(forKey: Self.folderBookmarksKey) as? [Data] ?? [] {
       var stale = false
-      if let url = try? URL(
-        resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI],
-        relativeTo: nil, bookmarkDataIsStale: &stale),
-        !stale, !grantedFolders.contains(url)
-      {
-        _ = url.startAccessingSecurityScopedResource()
-        grantedFolders.append(url)
-      }
+      let scoped = try? URL(
+        resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI, .withoutMounting],
+        relativeTo: nil, bookmarkDataIsStale: &stale)
+      let url = scoped ?? (try? URL(
+        resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
+        relativeTo: nil, bookmarkDataIsStale: &stale))
+      guard let url, !stale else { continue }
+      let location = url.standardizedFileURL.resolvingSymlinksInPath()
+      guard location.path != "/", !grantedFolders.contains(location) else { continue }
+      _ = url.startAccessingSecurityScopedResource()
+      grantedFolders.append(location)
     }
-    grantedFolderCount = grantedFolders.count
+  }
+
+  func openFullDiskAccessSettings() {
+    // System Settings may ask the user to restart Tessera after enabling access.
+    if fullDiskAccess != true { preferences.set(true, forKey: Self.fullDiskSetupPendingKey) }
+    let location = Bundle.main.bundleURL.deletingLastPathComponent().path
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(location, forType: .string)
+    openPrivacySettings("Privacy_AllFiles")
+  }
+
+  func openPrivacySettings(_ section: String) {
+    let url = URL(
+      string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(section)")!
+    if !NSWorkspace.shared.open(url) {
+      NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
+    }
   }
 
   func showPermissionHelp() {
-    NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
-    notice = tr(
-      "In Privacy & Security → Full Disk Access, add Tessera for Mac, then scan again. Accessible folders work without this permission.",
-      "在“隐私与安全 → 完全磁盘访问权限”中添加 Tessera for Mac，然后重新扫描。无需此权限也能分析可访问的文件夹。")
+    openAccessSetup()
   }
   func confirm(title: String, body: String, button: String, action: @escaping () -> Void) {
     let alert = NSAlert()
@@ -833,21 +1120,36 @@ struct RenderStatus: Decodable {
   }
   func emptyTrash() {
     guard !operation else { return }
+    if requireAccessSetup && (savedAccessScope == nil || skipFinderAccess) {
+      openAccessSetup()
+      return
+    }
     confirm(
       title: tr("Empty the entire Trash?", "清空整个废纸篓？"),
       body: tr(
-        "Finder will permanently delete all items in your Trash, including items outside this scan. macOS may ask for permission to control Finder. This cannot be undone.",
-        "Finder 将永久删除当前用户整个废纸篓中的项目，包括本次扫描之外的文件。macOS 可能询问控制 Finder 的权限，此操作无法撤销。"),
+        "Finder will permanently delete all items in your Trash, including items outside this scan. This cannot be undone.",
+        "Finder 将永久删除当前用户整个废纸篓中的项目，包括本次扫描之外的文件。此操作无法撤销。"),
       button: tr("Empty Trash", "清空废纸篓")
     ) { [weak self] in
       guard let self else { return }
       self.operation = true
       self.changed()
       self.worker.async {
+        let access = FinderAccess.check(prompt: false)
+        guard access == .allowed else {
+          DispatchQueue.main.async {
+            self.operation = false
+            self.finderAccess = access
+            self.openAccessSetup()
+            self.changed()
+          }
+          return
+        }
         var error: NSDictionary?
         let script = NSAppleScript(source: "tell application \"Finder\" to empty trash")
-        _ = script?.executeAndReturnError(&error)
+        let result = script?.executeAndReturnError(&error)
         let failure = error?[NSAppleScript.errorMessage] as? String
+          ?? (result == nil ? tr("Finder did not complete the request.", "Finder 未完成此操作。") : nil)
         DispatchQueue.main.async {
           self.operation = false
           if let failure {

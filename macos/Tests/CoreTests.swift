@@ -17,6 +17,7 @@ import Foundation
       "tessera-native-tests-" + UUID().uuidString, isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
+    try testAccessSetup(in: root)
     let fixture = root.appendingPathComponent("fixture.txt")
     try Data(repeating: 1, count: 16001).write(to: fixture)
     let modified = Date(timeIntervalSince1970: 1_700_000_001)
@@ -125,19 +126,67 @@ import Foundation
     assert(cacheStore.handle !== firstScan, "manual rescan must start a fresh scan")
     try wait { cacheStore.status.done }
     cacheStore.close()
+    print(
+      "Native tests passed: C ABI, binary layout, unchanged-layout suppression, identity replacement, descriptor-relative delete, elapsed time, Trash + Undo, Touch Bar state, and access setup."
+    )
+  }
+
+  @MainActor static func testAccessSetup(in root: URL) throws {
+    let fm = FileManager.default
+    let first = root.appendingPathComponent("authorized", isDirectory: true)
+    let other = root.appendingPathComponent("authorized-other", isDirectory: true)
+    try fm.createDirectory(at: first, withIntermediateDirectories: false)
+    try fm.createDirectory(at: other, withIntermediateDirectories: false)
+    defer {
+      try? fm.removeItem(at: first)
+      try? fm.removeItem(at: other)
+    }
     let preferencesName = "Tessera-access-tests-" + UUID().uuidString
     let preferences = UserDefaults(suiteName: preferencesName)!
     defer { preferences.removePersistentDomain(forName: preferencesName) }
+    preferences.set(true, forKey: "tessera.accessSetupCompleted.v1")
     let setupStore = Store(requireAccessSetup: true, preferences: preferences)
-    assert(setupStore.accessSetupPresented)
+    assert(setupStore.accessSetupPresented, "the old Continue flag did not verify any grants")
+    let locations = setupStore.scanPermissionLocations.map { $0.url.lastPathComponent }
+    assert(["Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music", "com~apple~CloudDocs"]
+      .allSatisfy(locations.contains))
     setupStore.start(first)
+    setupStore.finishAccessSetup()
     assert(setupStore.handle == nil, "access setup must precede the first scan")
+    try wait { !setupStore.accessSetupBusy }
+    setupStore.omitFinderAccess()
+    setupStore.rememberFolderAccess([other])
+    assert(!setupStore.canFinishAccessSetup, "selecting a different folder must not allow the scan")
+    let missing = root.appendingPathComponent("missing", isDirectory: true)
+    setupStore.requestFolderAccess([missing, first])
+    assert(!setupStore.canFinishAccessSetup, "the preflight must complete before a scan can start")
+    try wait { !setupStore.accessSetupBusy }
+    assert(setupStore.folderAccessStatus(missing) == .unavailable)
+    assert(setupStore.folderAccessStatus(first) == .allowed)
+    assert(setupStore.canFinishAccessSetup)
     setupStore.finishAccessSetup()
     try wait { setupStore.status.done }
-    assert(!setupStore.accessSetupPresented)
+    assert(!setupStore.accessSetupPresented && setupStore.root?.lastPathComponent == "authorized")
     setupStore.close()
-    print(
-      "Native tests passed: C ABI, binary layout, unchanged-layout suppression, identity replacement, descriptor-relative delete, elapsed time, Trash + Undo, Touch Bar state."
-    )
+    let reopened = Store(requireAccessSetup: true, preferences: preferences)
+    assert(!reopened.accessSetupPresented && reopened.skipFinderAccess)
+    let new = root.appendingPathComponent("authorized-neighbor", isDirectory: true)
+    reopened.start(new)
+    assert(reopened.accessSetupPresented && reopened.handle == nil,
+      "folder grants must compare path components instead of string prefixes")
+    try wait { !reopened.accessSetupBusy }
+    reopened.cancelAccessSetup()
+    assert(reopened.pendingScan == nil && !reopened.accessSetupPresented)
+    reopened.start(first)
+    try wait { reopened.status.done }
+    reopened.close()
+
+    preferences.set(true, forKey: "tessera.fullDiskSetupPending.v2")
+    let resumed = Store(requireAccessSetup: true, preferences: preferences)
+    assert(resumed.accessSetupPresented && resumed.accessScope == .fullDisk,
+      "relaunching from System Settings should resume Full Disk Access setup")
+    resumed.cancelAccessSetup()
+    assert(!resumed.accessSetupPresented && resumed.accessScope == .folders)
+    assert(!preferences.bool(forKey: "tessera.fullDiskSetupPending.v2"))
   }
 }
