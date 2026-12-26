@@ -213,9 +213,10 @@ struct Content: View {
                       if entry.dir { store.navigate(entry.id) }
                     }
                   }
-                  Button(tr("Load More", "加载更多")) { store.loadList(reset: false) }.buttonStyle(
-                    .borderless
-                  ).padding(6)
+                  if store.listHasMore && !store.isScanning {
+                    Button(tr("Load More", "加载更多")) { store.loadList(reset: false) }
+                      .buttonStyle(.borderless).padding(6).disabled(store.listLoading)
+                  }
                 }
               }.frame(minWidth: 210, idealWidth: 260, maxWidth: 380)
             }
@@ -311,7 +312,6 @@ struct Content: View {
       ToolbarItemGroup {
         Button {
           store.listVisible.toggle()
-          store.loadList(reset: true)
         } label: {
           Image(systemName: "list.bullet")
         }.help(tr("Toggle File List", "切换文件列表"))

@@ -192,6 +192,9 @@ enum FinderAccess {
   @Published var selection = Set<UInt32>()
   @Published var selected: Entry?
   @Published var entries = [Entry]()
+  @Published private(set) var listLoading = false
+  @Published private(set) var listHasMore = false
+  private var listRequest: UInt64 = 0
   @Published var listVisible = false
   @Published var inspectorVisible = true
   @Published var volumes = [Volume]()
@@ -526,6 +529,8 @@ enum FinderAccess {
     selection = []
     selected = nil
     entries = []
+    listHasMore = false
+    listLoading = false
     categories = []
     categoryFilter = nil
     crumbs = []
@@ -713,7 +718,16 @@ enum FinderAccess {
     }
   }
   func loadList(reset: Bool) {
+    if reset {
+      listRequest &+= 1
+      listLoading = false
+      listHasMore = false
+    } else if listLoading || !listHasMore || isScanning {
+      return
+    }
     guard listVisible, let core = handle else { return }
+    listLoading = true
+    let request = listRequest
     let gen = generation
     let id = view
     let logical = logical
@@ -721,8 +735,15 @@ enum FinderAccess {
     worker.async { [weak self] in
       let result = try? decode([Entry].self, ts_children(core.pointer, id, UInt32(offset), logical))
       DispatchQueue.main.async {
-        guard let self, self.generation == gen, self.view == id, let result else { return }
+        guard let self, self.generation == gen, self.listRequest == request else { return }
+        self.listLoading = false
+        guard self.listVisible, self.view == id, self.logical == logical else { return }
+        guard let result else {
+          if reset { self.entries = [] }
+          return
+        }
         if reset { self.entries = result } else { self.entries += result }
+        self.listHasMore = result.count == 100
       }
     }
   }

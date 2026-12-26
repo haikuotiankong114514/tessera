@@ -185,7 +185,7 @@ pub unsafe extern "C" fn ts_status(h: *const std::ffi::c_void) -> Buffer {
     Buffer::json(
         json!({ "files":totals.map_or(p.files,|v|v.files), "dirs":totals.map_or(p.dirs,|v|v.dirs), "scanned":n.size(), "logical":n.logical(),
         "errors":p.inaccessible, "nodes":t.len(), "treeBytes":if done { t.memory().total() } else { 0 }, "elapsedMs":if done { s.elapsed.load(Relaxed) } else { s.started.elapsed().as_millis() as u64 },
-        "done":s.done.load(std::sync::atomic::Ordering::Acquire), "rev":s.rev.load(Relaxed),
+        "done":done, "rev":s.rev.load(Relaxed),
         "error":*s.error.lock().unwrap_or_else(|e| e.into_inner()),
         "capacity":volume.as_ref().map_or(0,|v|v.total_bytes), "free":volume.as_ref().map_or(0,|v|v.free_bytes) }),
     )
@@ -329,12 +329,24 @@ pub unsafe extern "C" fn ts_children(
             return Buffer::json(json!([]));
         }
         let mut ids = t.children(NodeId(id)).collect::<Vec<_>>();
+        let offset = offset as usize;
+        if offset >= ids.len() {
+            return Buffer::json(json!([]));
+        }
         let mode = mode(logical);
-        ids.sort_unstable_by_key(|&id| std::cmp::Reverse(mode.of(&t.node(id))));
-        ids.into_iter()
-            .skip(offset as usize)
-            .take(100)
-            .collect::<Vec<_>>()
+        // A total order keeps equal-sized entries on consistent pages.
+        let key = |&id: &NodeId| (std::cmp::Reverse(mode.of(&t.node(id))), id);
+        if offset > 0 {
+            ids.select_nth_unstable_by_key(offset, key);
+        }
+        let remaining = &mut ids[offset..];
+        let count = remaining.len().min(100);
+        if count < remaining.len() {
+            remaining.select_nth_unstable_by_key(count, key);
+        }
+        let page = &mut remaining[..count];
+        page.sort_unstable_by_key(key);
+        page.to_vec()
     };
     Buffer::json(Value::Array(
         ids.into_iter().map(|id| details(s, id, false)).collect(),

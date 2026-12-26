@@ -18,6 +18,7 @@ import Foundation
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
     try testAccessSetup(in: root)
+    try testListPaging(in: root)
     let fixture = root.appendingPathComponent("fixture.txt")
     try Data(repeating: 1, count: 16001).write(to: fixture)
     let modified = Date(timeIntervalSince1970: 1_700_000_001)
@@ -129,6 +130,33 @@ import Foundation
     print(
       "Native tests passed: C ABI, binary layout, unchanged-layout suppression, identity replacement, descriptor-relative delete, elapsed time, Trash + Undo, Touch Bar state, and access setup."
     )
+  }
+
+  @MainActor static func testListPaging(in root: URL) throws {
+    let folder = root.appendingPathComponent("pages", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    for i in 0..<215 {
+      try Data(repeating: 1, count: i % 4 + 1).write(to: folder.appendingPathComponent("f-\(i)"))
+    }
+    let store = Store()
+    defer { store.close() }
+    store.listVisible = true
+    store.start(folder)
+    try wait { store.status.done && store.entries.count == 100 && !store.listLoading }
+    store.loadList(reset: false)
+    store.setLogical(true) // supersede the pending append with a new first page
+    try wait { !store.listLoading }
+    assert(store.entries.count == 100)
+    store.loadList(reset: false)
+    store.loadList(reset: false)
+    try wait { !store.listLoading }
+    assert(store.entries.count == 200)
+    store.loadList(reset: false)
+    try wait { !store.listLoading }
+    assert(store.entries.count == 215 && Set(store.entries.map(\.id)).count == 215)
+    assert(!store.listHasMore)
+    assert(store.entries.map(\.logical) == store.entries.map(\.logical).sorted(by: >))
   }
 
   @MainActor static func testAccessSetup(in root: URL) throws {

@@ -9,7 +9,7 @@ import { decodeLayout, isNodeId, Kind } from './lib/backend/codec';
 import { groupName, setLang, t } from './lib/i18n.svelte';
 
 type State = { generation: number; view: number; logical: boolean; scanning: boolean; ready: boolean; rev: number;
-  scheme: 'light' | 'dark'; accent: string; selection: number[]; reduced: boolean; lang: string; active: boolean; filter?: number };
+  scheme: 'light' | 'dark'; accent: string; selection: number[]; reduced: boolean; lang: string; active: boolean; showStats: boolean; filter?: number };
 type HostWindow = Window & { webkit?: { messageHandlers: { tessera: { postMessage(value: unknown): void } } }; tessera?: unknown };
 const win = window as HostWindow;
 const canvas = document.querySelector<HTMLCanvasElement>('#map')!;
@@ -182,6 +182,7 @@ function appearance() {
 }
 win.tessera={
   update(next: State){const old=state;state=next;host.scanning=next.scanning && next.active;host.sel=new Set(next.selection);host.filter=next.filter ?? null;
+    if (next.showStats && !old?.showStats) post('render-status', { stats: { ...engine.stats } });
     if (old?.lang !== next.lang) setLang(next.lang);
     const changed=!old||old.generation!==next.generation||old.view!==next.view||old.logical!==next.logical;
     if (changed) {
@@ -199,5 +200,7 @@ win.tessera={
   measure(){return { ...metrics, stats: {...engine.stats}, webgl:engine.stats.gpu, width:innerWidth,height:innerHeight,dpr:devicePixelRatio,userAgent:navigator.userAgent };},
   dispose(){disposed=true;layoutSerial++;clearHover();observer.disconnect();engine.destroy();},
 };
-engine.onStats = stats => post('render-status', { stats: { ...stats } });
+engine.onStats = stats => {
+  if (state?.showStats) post('render-status', { stats: { ...stats } });
+};
 post('ready');

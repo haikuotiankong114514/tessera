@@ -56,6 +56,7 @@ struct Treemap: NSViewRepresentable {
         "reduced": NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
         "lang": Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh-CN" : "en",
         "active": store.active && !(web.window?.isMiniaturized ?? false),
+        "showStats": store.showRenderStatus,
       ]
       if let filter = store.categoryFilter { props["filter"] = filter }
       let signature = try? JSONSerialization.data(withJSONObject: props, options: .sortedKeys)
@@ -112,7 +113,7 @@ struct Treemap: NSViewRepresentable {
       guard (body["generation"] as? NSNumber)?.uint32Value == store.generation else { return }
       switch action {
       case "render-status":
-        if let stats = body["stats"], let data = try? JSONSerialization.data(withJSONObject: stats)
+        if store.showRenderStatus, let stats = body["stats"], let data = try? JSONSerialization.data(withJSONObject: stats)
         {
           store.renderStatus = try? JSONDecoder().decode(RenderStatus.self, from: data)
         }
