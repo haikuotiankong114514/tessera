@@ -336,9 +336,6 @@ enum FinderAccess {
       accessSetupPresented = resumingFullDiskSetup || savedAccessScope == nil
     }
     reloadVolumes()
-    NotificationCenter.default.addObserver(
-      forName: NSWorkspace.didMountNotification, object: nil, queue: .main
-    ) { [weak self] _ in Task { @MainActor in self?.reloadVolumes() } }
     for name in [NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification] {
       NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
         [weak self] _ in
@@ -382,11 +379,47 @@ enum FinderAccess {
       }
     }
   }
+  // A slow mount must not hold the UI or the serial scan/layout worker.
+  private static let volumeQueue = DispatchQueue(label: "tessera.volumes", qos: .utility)
+  private enum VolumeState { case loading, ready, unavailable }
+  @Published private var volumeState = VolumeState.unavailable
+  private var reloadVolumesAgain = false
+
   func reloadVolumes() {
+    if volumeState == .loading {
+      reloadVolumesAgain = true
+      return
+    }
+    volumeState = .loading
+    Self.volumeQueue.async { [weak self] in
+      let snapshot = Self.readVolumes()
+      DispatchQueue.main.async {
+        guard let self else { return }
+        if self.reloadVolumesAgain {
+          self.reloadVolumesAgain = false
+          self.volumeState = .unavailable
+          self.reloadVolumes()
+          return
+        }
+        if let (local, mounted) = snapshot {
+          self.mountedPermissionLocations = mounted
+          self.volumes = local
+          self.volumeState = .ready
+        } else {
+          self.volumeState = .unavailable
+        }
+        if !self.accessSetupPresented && !self.accessSetupBusy && self.savedAccessScope == .fullDisk {
+          self.startPendingScan()
+        }
+      }
+    }
+  }
+
+  nonisolated private static func readVolumes() -> ([Volume], [ScanPermissionLocation])? {
     let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsBrowsableKey, .volumeIsLocalKey]
-    let urls =
-      FileManager.default.mountedVolumeURLs(
-        includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+    guard let urls = FileManager.default.mountedVolumeURLs(
+      includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes])
+    else { return nil }
     var local = [Volume]()
     var mounted = [ScanPermissionLocation]()
     for url in urls {
@@ -402,8 +435,7 @@ enum FinderAccess {
         url: url, name: name, capacity: Int64(space?.volumeTotalCapacity ?? 0),
         free: Int64(space?.volumeAvailableCapacity ?? 0)))
     }
-    mountedPermissionLocations = mounted
-    volumes = local
+    return (local, mounted)
   }
   func choose() {
     let panel = NSOpenPanel()
@@ -480,6 +512,11 @@ enum FinderAccess {
     guard !operation else { return }
     let location = url.standardizedFileURL.resolvingSymlinksInPath()
     if requireAccessSetup {
+      if savedAccessScope == .fullDisk && volumeState == .loading && !accessSetupPresented {
+        pendingScan = location
+        pendingScanForce = force
+        return
+      }
       if savedAccessScope == .fullDisk && fullDiskAccess == nil && !accessSetupPresented {
         pendingScan = location
         pendingScanForce = force
@@ -861,7 +898,7 @@ enum FinderAccess {
   private func hasScanAccess(_ url: URL, scope: ScanAccessScope) -> Bool {
     let components = url.pathComponents
     if scope == .fullDisk {
-      guard fullDiskAccess == true else { return false }
+      guard fullDiskAccess == true, volumeState == .ready else { return false }
       if components.dropFirst().first != "Volumes",
         !mountedPermissionLocations.contains(where: { components.starts(with: $0.url.pathComponents) })
       { return true }
