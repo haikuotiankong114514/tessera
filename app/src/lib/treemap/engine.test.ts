@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Kind, type Layout, type Rect } from '../backend/codec';
 import { makeColoring } from '../coloring';
 import { makeTheme } from '../theme';
@@ -20,13 +20,35 @@ function rect(id: number, x: number, y: number, w: number, h: number): Rect {
 
 const layout = (rects: Rect[]): Layout => ({ view: 0, rev: 1, bytesPerPx: 1, search: 0, rects });
 
-function engine() {
-  const canvas = { getContext: () => ({}) } as unknown as HTMLCanvasElement;
+function engine(scanning = false) {
+  const canvas = { getContext: () => ({ setTransform() {}, clearRect() {}, drawImage() {} }) } as unknown as HTMLCanvasElement;
   const theme = makeTheme('light', null);
-  const host: EngineHost = { sel: new Set<number>(), hoverId: null, filter: null, coloring: makeColoring('type', theme, []), hits: false, scanning: false, reduced: false, theme };
+  const host: EngineHost = { sel: new Set<number>(), hoverId: null, filter: null, coloring: makeColoring('type', theme, []), hits: false, scanning, reduced: false, theme };
   const painter = { scene() {}, overlay() {}, inOverlay: () => false, light: 0, reset() {} } as Painter;
   return new TreemapEngine(canvas, host, painter, fluentMotion, 6);
 }
+
+describe('scan scheduling', () => {
+  it.each([Kind.File, Kind.Unscanned])('only repaints animated scan overlays (kind %i)', kind => {
+    const callbacks: FrameRequestCallback[] = [];
+    const ctx = { setTransform() {}, clearRect() {}, drawImage() {} };
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => ctx }) });
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => callbacks.push(cb));
+    try {
+      const e = engine(true);
+      e.painter.inOverlay = it => it.r.kind === Kind.Unscanned;
+      e.apply(layout([{ ...rect(1, 0, 0, 50, 50), kind }]), 'instant');
+      callbacks.shift()!(16);
+      expect(callbacks).toHaveLength(kind === Kind.Unscanned ? 1 : 0);
+      e.apply(layout([]), 'instant');
+      expect(callbacks).toHaveLength(1);
+      callbacks.shift()!(32);
+      expect(callbacks).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe('live layouts', () => {
   it('put sub-pixel moves in place without an animation', () => {

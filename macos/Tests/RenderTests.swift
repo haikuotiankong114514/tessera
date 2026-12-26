@@ -17,6 +17,8 @@ import WebKit
       "tessera-render-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(
+      at: root.appendingPathComponent("empty"), withIntermediateDirectories: false)
     for n in 0..<50 {
       try Data(repeating: UInt8(n), count: 4096 * (n + 1)).write(
         to: root.appendingPathComponent("file-\(n).txt"))
@@ -31,7 +33,9 @@ import WebKit
       print("WebKit not ready: \(String(describing:store.notice)); \(String(describing:web.url))")
       throw error
     }
-    let file = try decode([Entry].self, ts_children(store.handle!.pointer, 0, 0, false))[0]
+    let children = try decode([Entry].self, ts_children(store.handle!.pointer, 0, 0, false))
+    let file = children.first { !$0.dir }!
+    let empty = children.first { $0.dir }!
     var hoverName: String?
     web.callAsyncJavaScript(
       "return (await fetch(url)).text()",
@@ -66,6 +70,64 @@ import WebKit
       String(
         data: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]),
         encoding: .utf8)!)
+    assert(store.renderStatus == nil)
+    store.showRenderStatus = true
+    coordinator.update()
+    try wait { store.renderStatus != nil }
+    assert(store.renderStatus!.rects > 0)
+    store.showRenderStatus = false
+    coordinator.update()
+    store.renderStatus = nil
+
+    // The first empty layout is delivered in full. The last one is a 204
+    // because only the scan state changed. Exercise the real scheme handler.
+    var messages: [String]?
+    web.callAsyncJavaScript(
+      """
+      const state = {generation, view, logical:false, scanning:true, ready:true, rev:1,
+        active:true, scheme:'light', accent:'#0066ff', selection:[], reduced:true,
+        showStats:false, lang:'en'};
+      const waitFor = async condition => {
+        for (let i=0; i<200; i++) {
+          if (condition()) return;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        throw Error("Empty layout timed out");
+      };
+      const originalFetch = window.fetch;
+      const statuses = [];
+      window.fetch = async (...args) => {
+        const response = await originalFetch(...args);
+        if (response.url.startsWith('tessera://app/layout')) statuses.push(response.status);
+        return response;
+      };
+      try {
+        const before = tessera.measure().requests;
+        tessera.update(state);
+        await waitFor(() => tessera.measure().requests > before);
+        const el = document.getElementById('message');
+        const during = el.textContent;
+        tessera.update({...state, scanning:false});
+        await waitFor(() => statuses.length >= 2);
+        window.webkit.messageHandlers.tessera.postMessage({
+          generation, action:'render-status', stats:tessera.measure().stats
+        });
+        return [statuses.join(','), during, el.textContent];
+      } finally {
+        window.fetch = originalFetch;
+      }
+      """, arguments: ["generation": store.generation, "view": empty.id], in: nil, in: .page
+    ) { result in
+      switch result {
+      case .success(let value): messages = value as? [String]
+      case .failure(let error): resultError = error.localizedDescription
+      }
+    }
+    try wait { messages != nil || resultError != nil }
+    assert(
+      messages == ["200,204", "Discovering files…", "No files to display"],
+      resultError ?? "Unexpected empty view responses: \(String(describing: messages))")
+    assert(store.renderStatus == nil, "late stats must be ignored after closing diagnostics")
     store.close()
   }
 }

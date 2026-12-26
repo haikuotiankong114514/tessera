@@ -34,6 +34,17 @@ let lastSelected: number | null = null;
 const metrics = { requests: 0, layoutBytes: 0, decodedMs: [] as number[], roundTripMs: [] as number[], errors: [] as string[] };
 function post(action: string, extra: object = {}) { win.webkit?.messageHandlers.tessera.postMessage({ action, generation: state?.generation ?? 0, ...extra }); }
 function request(kind: MotionKind = 'update') { pending = kind; if (!inFlight) void pump(); }
+// A finished scan can return 204 when its last layout is still empty.
+function updateMessage() {
+  if (!state || engine.stats.rects > 0) {
+    message.textContent = '';
+    return;
+  }
+  const zh = state.lang === 'zh-CN';
+  if (state.scanning) message.textContent = zh ? '正在发现文件…' : 'Discovering files…';
+  else message.textContent = appliedSerial !== layoutSerial ? '' : zh ? '这里没有可显示的文件' : 'No files to display';
+}
+
 async function pump() {
   if (inFlight || !state || !pending || disposed || !state.active || !state.ready || !engine.W || !engine.H) return;
   const kind = pending; pending = null; inFlight = true;
@@ -53,7 +64,7 @@ async function pump() {
     engine.apply(layout, kind);
     appliedSerial = serial;
     syncHover();
-    message.textContent = layout.rects.length ? '' : capture.scanning ? (capture.lang === 'zh-CN' ? '正在发现文件…' : 'Discovering files…') : (capture.lang === 'zh-CN' ? '这里没有可显示的文件' : 'No files to display');
+    updateMessage();
   } catch (error) { if (serial !== layoutSerial || state.generation !== capture.generation) return; const text = String(error); metrics.errors.push(text); post('error', { message: text }); }
   finally { inFlight = false; if (pending) void pump(); }
 }
@@ -192,8 +203,8 @@ win.tessera={
     }
     if (!old || old.generation !== next.generation) {
       engine.apply({ view: next.view, rev: next.rev, bytesPerPx: 0, search: 0, rects: [] }, 'instant');
-      message.textContent = next.scanning ? (next.lang === 'zh-CN' ? '正在发现文件…' : 'Discovering files…') : '';
     }
+    if (changed || old?.scanning !== next.scanning || old?.lang !== next.lang) updateMessage();
     if(!old || old.scheme!==next.scheme || old.accent!==next.accent || old.reduced!==next.reduced)appearance();
     if(changed || !old || old.rev!==next.rev || old.scanning!==next.scanning || (!old.ready && next.ready) || (!old.active&&next.active))request(changed ? 'instant' : 'live');else engine.kick();
   },

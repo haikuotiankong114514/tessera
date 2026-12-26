@@ -518,7 +518,8 @@ export class TreemapEngine {
     this.stats.frameMs = this.stats.frameMs ? this.stats.frameMs * 0.9 + cost * 0.1 : cost;
     this.frames.push(now);
     while (this.frames.length && this.frames[0] < now - 1000) this.frames.shift();
-    const cont = (host.scanning && !host.reduced) || (this.mouse.in && this.mouse.moved);
+    // Only overlay tiles (the moving scan stripes) animate between layouts.
+    const cont = (host.scanning && ovTiles.length > 0 && !host.reduced) || (this.mouse.in && this.mouse.moved);
     this.mouse.moved = false;
     const going = moving || easing || cont;
     if (going) this.kick();
