@@ -306,7 +306,18 @@ pub unsafe extern "C" fn ts_nav(h: *const std::ffi::c_void, id: u32, logical: bo
         return Buffer::json(Value::Null);
     };
     let t = s.tree.read().unwrap_or_else(|e| e.into_inner());
-    let nav = layout::nav(&t, NodeId(id), mode(logical));
+    // Removed subtrees keep their arena slots, so a surviving parent can
+    // still be found even when several levels disappeared at once.
+    let id = NodeId(id);
+    let view = if id.index() < t.len() {
+        std::iter::once(id)
+            .chain(t.ancestors(id))
+            .find(|&n| t.node(n).is_dir() && !t.is_deleted(n))
+            .unwrap_or(NodeId::ROOT)
+    } else {
+        NodeId::ROOT
+    };
+    let nav = layout::nav(&t, view, mode(logical));
     Buffer::json(
         json!({"up":nav.up.map(|id|id.0), "crumbs":nav.crumbs.iter().map(|(id,name)| json!({"id":id.0,"name":name})).collect::<Vec<_>>() }),
     )
@@ -325,33 +336,107 @@ pub unsafe extern "C" fn ts_children(
     };
     let ids = {
         let t = s.tree.read().unwrap_or_else(|e| e.into_inner());
-        if id as usize >= t.len() {
-            return Buffer::json(json!([]));
-        }
-        let mut ids = t.children(NodeId(id)).collect::<Vec<_>>();
-        let offset = offset as usize;
-        if offset >= ids.len() {
-            return Buffer::json(json!([]));
-        }
-        let mode = mode(logical);
-        // A total order keeps equal-sized entries on consistent pages.
-        let key = |&id: &NodeId| (std::cmp::Reverse(mode.of(&t.node(id))), id);
-        if offset > 0 {
-            ids.select_nth_unstable_by_key(offset, key);
-        }
-        let remaining = &mut ids[offset..];
-        let count = remaining.len().min(100);
-        if count < remaining.len() {
-            remaining.select_nth_unstable_by_key(count, key);
-        }
-        let page = &mut remaining[..count];
-        page.sort_unstable_by_key(key);
-        page.to_vec()
+        ranked_children(&t, NodeId(id), offset as usize, 100, mode(logical)).0
     };
     Buffer::json(Value::Array(
         ids.into_iter().map(|id| details(s, id, false)).collect(),
     ))
 }
+fn ranked_children(
+    t: &Tree,
+    dir: NodeId,
+    offset: usize,
+    limit: usize,
+    mode: SizeMode,
+) -> (Vec<NodeId>, bool) {
+    if dir.index() >= t.len() || !t.node(dir).is_dir() || t.is_deleted(dir) {
+        return (Vec::new(), false);
+    }
+    let mut ids = t.children(dir).collect::<Vec<_>>();
+    if offset >= ids.len() {
+        return (Vec::new(), false);
+    }
+    // A total order keeps equal-sized entries on consistent pages.
+    let key = |&id: &NodeId| (std::cmp::Reverse(mode.of(&t.node(id))), id);
+    if offset > 0 {
+        ids.select_nth_unstable_by_key(offset, key);
+    }
+    let remaining = &mut ids[offset..];
+    let more = limit < remaining.len();
+    if more {
+        remaining.select_nth_unstable_by_key(limit, key);
+    }
+    let count = remaining.len().min(limit);
+    let page = &mut remaining[..count];
+    page.sort_unstable_by_key(key);
+    (page.to_vec(), more)
+}
+
+#[derive(serde::Serialize)]
+struct ListEntry {
+    id: u32,
+    name: String,
+    disk: u64,
+    logical: u64,
+    dir: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListPage {
+    entries: Vec<ListEntry>,
+    has_more: bool,
+    rev: u32,
+}
+
+/// The list needs only tree data. Leave filesystem probes, paths and
+/// recursive totals to the inspector and operation validation.
+/// # Safety
+/// `h` is null or a live handle returned by `ts_create`, not concurrently released.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_list_page(
+    h: *const std::ffi::c_void,
+    id: u32,
+    offset: u32,
+    limit: u32,
+    logical: bool,
+) -> Buffer {
+    let Some(s) = (unsafe { session(h.cast()) }) else {
+        return Buffer::json(Value::Null);
+    };
+    let t = s.tree.read().unwrap_or_else(|e| e.into_inner());
+    let (ids, has_more) = ranked_children(
+        &t,
+        NodeId(id),
+        offset as usize,
+        limit as usize,
+        mode(logical),
+    );
+    let entries = ids
+        .into_iter()
+        .map(|id| {
+            let n = t.node(id);
+            ListEntry {
+                id: id.0,
+                name: t.name_lossy(id),
+                disk: n.size(),
+                logical: n.logical(),
+                dir: n.is_dir(),
+            }
+        })
+        .collect();
+    let rev = s.rev.load(Relaxed);
+    drop(t);
+    Buffer::new(
+        serde_json::to_vec(&ListPage {
+            entries,
+            has_more,
+            rev,
+        })
+        .unwrap_or_default(),
+    )
+}
+
 /// # Safety
 /// `h` is a live session and `path` points to `len` readable filesystem bytes during this call.
 #[unsafe(no_mangle)]

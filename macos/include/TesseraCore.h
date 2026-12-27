@@ -15,6 +15,7 @@ TSBuffer ts_details(const void *session, uint32_t id);
 TSBuffer ts_nav(const void *session, uint32_t id, bool logical);
 TSBuffer ts_categories(const void *session, uint32_t id, bool logical);
 TSBuffer ts_children(const void *session, uint32_t id, uint32_t offset, bool logical);
+TSBuffer ts_list_page(const void *session, uint32_t id, uint32_t offset, uint32_t limit, bool logical);
 TSBuffer ts_refresh(const void *session, const uint8_t *path, size_t len);
 TSBuffer ts_validate(const void *session, uint32_t id);
 void *ts_watch_create(const uint8_t *path, size_t len, void (*callback)(const uint8_t *, size_t, uint32_t, void *), void *context);

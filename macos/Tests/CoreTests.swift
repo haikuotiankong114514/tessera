@@ -17,8 +17,14 @@ import Foundation
       "tessera-native-tests-" + UUID().uuidString, isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
-    try testAccessSetup(in: root)
+    try testSlowVolumeRefresh()
     try testListPaging(in: root)
+    try testLiveList(in: root)
+    if CommandLine.arguments.contains("--list-only") {
+      print("Passed slow volumes, list paging, live ordering and directory removal")
+      return
+    }
+    try testAccessSetup(in: root)
     let fixture = root.appendingPathComponent("fixture.txt")
     try Data(repeating: 1, count: 16001).write(to: fixture)
     let modified = Date(timeIntervalSince1970: 1_700_000_001)
@@ -139,7 +145,7 @@ import Foundation
     for i in 0..<215 {
       try Data(repeating: 1, count: i % 4 + 1).write(to: folder.appendingPathComponent("f-\(i)"))
     }
-    let store = Store()
+    let store = Store(volumeReader: { ([], []) })
     defer { store.close() }
     store.listVisible = true
     store.start(folder)
@@ -157,6 +163,85 @@ import Foundation
     assert(store.entries.count == 215 && Set(store.entries.map(\.id)).count == 215)
     assert(!store.listHasMore)
     assert(store.entries.map(\.logical) == store.entries.map(\.logical).sorted(by: >))
+  }
+
+  @MainActor static func testLiveList(in root: URL) throws {
+    let fm = FileManager.default
+    let parent = root.appendingPathComponent("parent", isDirectory: true)
+    let child = parent.appendingPathComponent("child", isDirectory: true)
+    let sibling = root.appendingPathComponent("sibling", isDirectory: true)
+    try fm.createDirectory(at: child, withIntermediateDirectories: true)
+    try fm.createDirectory(at: sibling, withIntermediateDirectories: false)
+    defer {
+      try? fm.removeItem(at: parent)
+      try? fm.removeItem(at: sibling)
+    }
+    for i in 0..<215 {
+      try Data([1]).write(to: child.appendingPathComponent("file-\(i)"))
+    }
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.listVisible = true
+    store.setLogical(true)
+    store.start(root)
+    try wait { store.status.done && store.entries.count == 2 }
+    // Feed the same dirty-directory path as FSEvents, deterministically.
+    store.monitor?.stop()
+    let base = store.root!
+    let core = store.handle!
+    let parentID = store.entries.first { $0.name == "parent" }!.id
+    var firstView: UInt32?
+    store.render = { [weak store] in
+      guard let store, firstView == nil, store.view == parentID else { return }
+      firstView = store.view
+      assert(store.entries.isEmpty && store.selection.isEmpty && store.crumbs.isEmpty)
+    }
+    store.select([parentID])
+    store.navigate(parentID)
+    try wait { store.view == parentID && store.entries.first?.name == "child" }
+    assert(firstView == parentID)
+    store.render = nil
+    let childID = store.entries[0].id
+    store.navigate(childID)
+    try wait { store.view == childID && store.entries.count == 100 }
+    store.loadList(reset: false)
+    try wait { store.entries.count == 200 }
+    let original = store.entries
+    func refresh(_ path: URL) throws {
+      let rev = store.status.rev
+      store.dirty.insert(path)
+      store.flushDirty()
+      try wait { store.status.rev != rev && !store.listLoading }
+    }
+    try Data([1]).write(to: sibling.appendingPathComponent("unrelated"))
+    try refresh(base.appendingPathComponent("sibling"))
+    assert(store.entries == original)
+    let current = base.appendingPathComponent("parent/child")
+    try Data(repeating: 2, count: 8192).write(to: child.appendingPathComponent("large"))
+    try refresh(current)
+    assert(store.entries.count == 200 && store.entries.first?.name == "large")
+
+    // The tree can advance before the UI has polled the new revision.
+    try Data(repeating: 3, count: 16384).write(to: child.appendingPathComponent("larger"))
+    let bytes = Array(current.path.utf8)
+    _ = bytes.withUnsafeBufferPointer { unpack(ts_refresh(core.pointer, $0.baseAddress, $0.count)) }
+    store.loadList(reset: false)
+    try wait { !store.listLoading }
+    assert(store.entries.first?.name == "larger")
+    assert(!store.listHasMore, "a revision change must not require a second click")
+    assert(store.entries.count == 217 && Set(store.entries.map(\.id)).count == 217)
+    assert(!store.listHasMore)
+    let exact = try decode(ListPage.self, ts_list_page(core.pointer, childID, 117, 100, true))
+    assert(exact.entries.count == 100 && !exact.hasMore)
+    store.select([store.entries[0].id])
+    try wait { store.selected != nil }
+    try fm.removeItem(at: parent)
+    try refresh(base)
+    try wait { store.view == 0 && store.entries.first?.name == "sibling" }
+    assert(store.crumbs.last?.id == 0 && store.up == nil)
+    assert(store.selection.isEmpty && store.selected == nil)
+    let removed = try decode([Entry].self, ts_children(core.pointer, childID, 0, true))
+    assert(removed.isEmpty)
   }
 
   @MainActor static func testAccessSetup(in root: URL) throws {

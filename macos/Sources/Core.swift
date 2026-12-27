@@ -63,6 +63,20 @@ struct Entry: Codable, Identifiable, Hashable {
     }
   }
 }
+struct ListEntry: Decodable, Identifiable, Equatable {
+  let id: UInt32
+  let name: String
+  let disk: UInt64
+  let logical: UInt64
+  let dir: Bool
+}
+
+struct ListPage: Decodable {
+  let entries: [ListEntry]
+  let hasMore: Bool
+  let rev: UInt32
+}
+
 struct Nav: Decodable {
   struct Crumb: Decodable {
     let id: UInt32
@@ -191,7 +205,8 @@ enum FinderAccess {
   @Published var logical = false
   @Published var selection = Set<UInt32>()
   @Published var selected: Entry?
-  @Published var entries = [Entry]()
+  @Published var entries = [ListEntry]()
+  private var listRevision: UInt32?
   @Published private(set) var listLoading = false
   @Published private(set) var listHasMore = false
   private var listRequest: UInt64 = 0
@@ -324,9 +339,13 @@ enum FinderAccess {
     }
   }
 
-  init(requireAccessSetup: Bool = false, preferences: UserDefaults = .standard) {
+  init(
+    requireAccessSetup: Bool = false, preferences: UserDefaults = .standard,
+    volumeReader: @escaping VolumeReader = { Store.readVolumes() }
+  ) {
     self.requireAccessSetup = requireAccessSetup
     self.preferences = preferences
+    self.volumeReader = volumeReader
     super.init()
     if requireAccessSetup {
       restoreFolderAccess()
@@ -380,7 +399,9 @@ enum FinderAccess {
     }
   }
   // A slow mount must not hold the UI or the serial scan/layout worker.
-  private static let volumeQueue = DispatchQueue(label: "tessera.volumes", qos: .utility)
+  typealias VolumeReader = @Sendable () -> ([Volume], [ScanPermissionLocation])?
+  private let volumeReader: VolumeReader
+  private let volumeQueue = DispatchQueue(label: "tessera.volumes", qos: .utility)
   private enum VolumeState { case loading, ready, unavailable }
   @Published private var volumeState = VolumeState.unavailable
   private var reloadVolumesAgain = false
@@ -391,8 +412,8 @@ enum FinderAccess {
       return
     }
     volumeState = .loading
-    Self.volumeQueue.async { [weak self] in
-      let snapshot = Self.readVolumes()
+    volumeQueue.async { [weak self, volumeReader] in
+      let snapshot = volumeReader()
       DispatchQueue.main.async {
         guard let self else { return }
         if self.reloadVolumesAgain {
@@ -641,7 +662,7 @@ enum FinderAccess {
           self.timer?.invalidate()
           self.timer = nil
           self.refreshNav()
-          self.loadList(reset: true)
+          self.loadList(reset: true, minimumRows: self.entries.count)
           self.refreshSelection()
           self.scheduleDirty()
         }
@@ -698,15 +719,23 @@ enum FinderAccess {
           self.history.append(self.view)
           self.forward = []
         }
-        self.view = id
-        self.selection = []
-        self.selected = nil
-        self.changed()
+        self.switchView(to: id)
         self.refreshNav()
-        self.loadList(reset: true)
       }
     }
   }
+  private func switchView(to id: UInt32) {
+    entries = []
+    selection = []
+    selected = nil
+    crumbs = []
+    up = nil
+    categories = []
+    view = id
+    changed()
+    loadList(reset: true)
+  }
+
   func goBack() {
     guard let id = history.popLast() else { return }
     forward.append(view)
@@ -744,21 +773,32 @@ enum FinderAccess {
     let logical = logical
     worker.async { [weak self] in
       let nav = try? decode(Nav.self, ts_nav(core.pointer, id, logical))
+      guard let nav, let live = nav.crumbs.last?.id else { return }
       let categories =
-        (try? decode([CategoryTotal].self, ts_categories(core.pointer, id, logical))) ?? []
+        (try? decode([CategoryTotal].self, ts_categories(core.pointer, live, logical))) ?? []
       DispatchQueue.main.async {
-        guard let self, self.generation == gen, self.view == id, let nav else { return }
+        guard let self, self.generation == gen, self.view == id, self.logical == logical else { return }
+        if live != id {
+          // A watcher update removed the current folder or one of its parents.
+          self.history = []
+          self.forward = []
+          self.switchView(to: live)
+        }
         self.up = nav.up
         self.crumbs = nav.crumbs
         self.categories = categories
       }
     }
   }
-  func loadList(reset: Bool) {
+  func loadList(reset: Bool, minimumRows: Int = 100) {
     if reset {
       listRequest &+= 1
-      listLoading = false
-      listHasMore = false
+      listRevision = nil
+      if !listVisible || handle == nil {
+        listLoading = false
+        listHasMore = false
+        return
+      }
     } else if listLoading || !listHasMore || isScanning {
       return
     }
@@ -769,18 +809,32 @@ enum FinderAccess {
     let id = view
     let logical = logical
     let offset = reset ? 0 : entries.count
+    let limit = max(100, minimumRows)
     worker.async { [weak self] in
-      let result = try? decode([Entry].self, ts_children(core.pointer, id, UInt32(offset), logical))
+      let page = try? decode(
+        ListPage.self, ts_list_page(core.pointer, id, UInt32(offset), UInt32(limit), logical))
       DispatchQueue.main.async {
         guard let self, self.generation == gen, self.listRequest == request else { return }
         self.listLoading = false
         guard self.listVisible, self.view == id, self.logical == logical else { return }
-        guard let result else {
-          if reset { self.entries = [] }
+        guard let page else {
+          if reset {
+            self.entries = []
+            self.listHasMore = false
+          }
           return
         }
-        if reset { self.entries = result } else { self.entries += result }
-        self.listHasMore = result.count == 100
+        if reset {
+          if self.entries != page.entries { self.entries = page.entries }
+        } else if self.listRevision == page.rev {
+          self.entries += page.entries
+        } else {
+          // Re-rank the prefix including the requested page in one snapshot.
+          self.loadList(reset: true, minimumRows: offset + limit)
+          return
+        }
+        self.listRevision = page.rev
+        if self.listHasMore != page.hasMore { self.listHasMore = page.hasMore }
       }
     }
   }
