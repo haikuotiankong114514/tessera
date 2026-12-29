@@ -268,6 +268,7 @@ enum FinderAccess {
   private var refreshBusy = false
   private var cacheEligible = true
   var pollBusy = false
+  var liveUpdatesAvailable: Bool { monitor != nil && watchID != nil }
   var isScanning: Bool { root != nil && !status.done }
   var canDelete: Bool { !selection.isEmpty && !isScanning && !operation }
   var canUndo: Bool { !undoBatches.isEmpty && !operation && !isScanning }

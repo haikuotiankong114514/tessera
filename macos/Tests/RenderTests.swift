@@ -72,11 +72,32 @@ import WebKit
         encoding: .utf8)!)
     assert(store.renderStatus == nil)
     store.showRenderStatus = true
+    store.scanFrames &+= 1
     coordinator.update()
-    try wait { store.renderStatus != nil }
+    try wait { store.renderStatus != nil && !coordinator.diagnostics.samples.isEmpty }
     assert(store.renderStatus!.rects > 0)
+    let id = coordinator.diagnostics.samples.last!["id"] as! UInt64
+    var joined: Bool?
+    web.callAsyncJavaScript(
+      """
+      for (let i=0; i<200; i++) {
+        const sample = tessera.measure().layoutTrace.find(r => r.id === id);
+        if (sample) return sample.generation === generation && sample.status === status;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      return false;
+      """, arguments: [
+        "id": id, "generation": store.generation,
+        "status": coordinator.diagnostics.samples.last!["status"] as! Int,
+      ], in: nil, in: .page
+    ) { result in
+      if case .success(let ok) = result { joined = ok as? Bool } else { joined = false }
+    }
+    try wait { joined != nil }
+    assert(joined == true, "Renderer and native layout trace did not match")
     store.showRenderStatus = false
     coordinator.update()
+    assert(coordinator.diagnostics.samples.isEmpty)
     store.renderStatus = nil
 
     // The first empty layout is delivered in full. The last one is a 204

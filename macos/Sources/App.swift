@@ -215,11 +215,17 @@ struct Content: View {
               ProgressView().controlSize(.small)
               Text(tr("Scanning", "正在扫描"))
             } else {
-              Image(
-                systemName: store.status.error == nil
-                  ? "checkmark.circle" : "exclamationmark.circle"
-              ).foregroundStyle(.secondary)
-              Text(store.status.error == nil ? tr("Live", "实时更新") : tr("Partial results", "部分结果"))
+              let live = store.status.error == nil && store.liveUpdatesAvailable
+              Image(systemName: live ? "checkmark.circle" : "exclamationmark.circle")
+                .foregroundStyle(.secondary)
+              if store.status.error != nil {
+                Text(tr("Partial results", "部分结果"))
+              } else if live {
+                Text(tr("Live", "实时更新"))
+              } else {
+                Text(tr("Manual refresh", "需手动刷新"))
+                  .help(tr("Rescan to see file changes.", "请重新扫描以查看文件变更。"))
+              }
             }
             if store.showRenderStatus, let stats = store.renderStatus {
               Text(

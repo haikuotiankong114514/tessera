@@ -102,13 +102,16 @@ import Foundation
     let own = try decode([Entry].self, ts_children(store.handle!.pointer, 0, 0, false))[0]
     store.select([own.id])
     try wait { store.selected != nil }
-    store.remove(permanent: false)
-    try wait { !store.operation }
-    assert(!fm.fileExists(atPath: own.url.path), store.notice ?? "Trash move failed")
-    assert(store.canUndo)
-    store.undo()
-    try wait { !store.operation }
-    assert(fm.fileExists(atPath: own.url.path))
+    let localOnly = CommandLine.arguments.contains("--local-only")
+    if !localOnly {
+      store.remove(permanent: false)
+      try wait { !store.operation }
+      assert(!fm.fileExists(atPath: own.url.path), store.notice ?? "Trash move failed")
+      assert(store.canUndo)
+      store.undo()
+      try wait { !store.operation }
+      assert(fm.fileExists(atPath: own.url.path))
+    }
     let touch = TouchBarAnchor.Controller(store)
     touch.install()
     guard let bar = touch.bar else { fatalError("Touch Bar missing") }
@@ -127,21 +130,34 @@ import Foundation
     cacheStore.start(first)
     try wait { cacheStore.status.done }
     let firstScan = cacheStore.handle!
+    let watched = cacheStore.liveUpdatesAvailable
     cacheStore.start(first)
     assert(
       cacheStore.handle === firstScan, "clicking the active location must not restart its scan")
     cacheStore.start(other)
     try wait { cacheStore.status.done }
-    try Data([8, 9]).write(to: first.appendingPathComponent("added-while-away.txt"))
+    if !localOnly || !watched {
+      try Data([8, 9]).write(to: first.appendingPathComponent("added-while-away.txt"))
+    }
     cacheStore.start(first)
-    assert(
-      cacheStore.handle === firstScan && cacheStore.status.done,
-      "switching back should reuse the scan")
-    try wait { cacheStore.status.files == 2 }
+    if localOnly && !watched {
+      assert(cacheStore.handle !== firstScan, "an unwatched tree must not be reused")
+      try wait { cacheStore.status.done && cacheStore.status.files == 2 }
+      print("Verified a fresh scan after leaving an unwatched folder")
+    } else {
+      assert(
+        cacheStore.handle === firstScan && cacheStore.status.done,
+        "switching back should reuse the scan")
+      if !localOnly { try wait { cacheStore.status.files == 2 } }
+    }
     cacheStore.rescan()
     assert(cacheStore.handle !== firstScan, "manual rescan must start a fresh scan")
     try wait { cacheStore.status.done }
     cacheStore.close()
+    if localOnly {
+      print("Passed local native tests including selection bursts, navigation, layout, file identity, temporary removal, Touch Bar state and cache policy. Skipped system Trash/Undo and FSEvents delivery.")
+      return
+    }
     print(
       "Native tests passed: C ABI, binary layout, unchanged-layout suppression, identity replacement, descriptor-relative delete, elapsed time, Trash + Undo, Touch Bar state, and access setup."
     )

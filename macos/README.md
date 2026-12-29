@@ -14,6 +14,8 @@ compiler and Node 24. From the repository root:
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 macos/build.sh --universal
 macos/test.sh
+macos/test-panels.sh
+python3 -B macos/Tests/test_layout_summary.py
 macos/test-renderer.sh
 ```
 
@@ -26,9 +28,30 @@ not measure visible animation performance or test the physical Touch Bar.
 For a focused check, run `macos/test.sh --list-only`. It builds the Rust
 bridge and exercises the native list in a hidden AppKit window, with synthetic
 files and injected volume results. Tests cover selection across live changes,
-paging, size modes, navigation, removal, and stale requests. They dispatch
-AppKit actions in process. This subset does not exercise Finder, Trash, the
-WebKit map, or physical mouse and display timing.
+paging, size modes, navigation, removal, and stale requests. It also runs
+the layout scheme handler with a real Rust scan and an in-process substitute
+for the receiving WebKit task. The separate panel suite checks resizing at
+900 × 560 and 1430 × 830, focus, page restoration and table release with a
+placeholder map. Neither test exercises Finder, Trash or display timing.
+Run `npm run check && npm test` in `app` to test the renderer adapter with
+the production engine, binary codec and simulated browser events.
+
+Use `macos/test.sh --local-only` to include the native ABI, file replacement,
+disposable deletion, symlink, cache and Touch Bar controller checks on a host
+without system Trash or file event delivery. This subset explicitly skips
+Trash/Undo and live event delivery. If the system refuses to install the
+watcher, the status bar shows Manual refresh and the test requires a fresh
+scan with updated contents on return to that location.
+The default test command still requires both system integrations.
+
+### File list and selection
+
+The file list loads 100 rows at a time. Closing it drops the row views and
+reopening restores the loaded prefix. A live reordering can move selected
+items beyond that prefix. The breadcrumb bar then reports how many selected
+items are outside loaded rows. Moving these items to Trash requires confirming
+the whole selection. Permanent deletion always requires confirmation. A
+changed selection, folder or scan invalidates a pending confirmation.
 
 ## SSD scanning and measurement
 
@@ -58,6 +81,40 @@ identical scan roots and view sizes; include all attributable WebKit processes
 when measuring memory. The native app executable accepts `--scan PATH` and
 `--diagnostics FILE` for local scan and binary-bridge diagnostics. Use a visible
 window and Instruments for frame pacing and input latency.
+
+## Trace map requests
+
+For an interactive sample, open Help → Show Rendering Diagnostics, then
+toggle the list, resize or navigate. Use Help → Export Rendering Diagnostics
+to save a local JSON snapshot before switching diagnostics off. This export
+excludes file names, paths, error text and the user agent. It includes node
+numbers, dimensions, timing and aggregate scan sizes. The separate
+`--diagnostics FILE` mode samples two seconds after completion and retains
+the previous CLI fields, including errors. Neither mode uploads a report.
+
+```sh
+python3 macos/Tools/summarize-layout.py Tessera-Rendering.json --group-by size
+```
+
+The latest 120 layout records on each side are kept in memory. The summary
+joins unique generation and request ID pairs after checking dimensions, view,
+force and response status. Compare accepted 200 responses separately from
+unchanged 204 responses. Stale and failed responses have their own counts.
+Older exports contain aggregate successful round trips only.
+
+| Metric | Interval |
+| --- | --- |
+| `queueMs` | From dispatch to the serial core worker starting |
+| `rustMs`, `copyMs` | Rust layout call, then Swift copying and freeing the buffer |
+| `mainMs`, `finishMs` | Returning to the main queue, then completing the URL scheme response |
+| `roundTripMs` | Browser request start through body receipt, or response headers for 204 |
+| `decodedMs`, `applyMs` | Decoding then applying the layout to the engine |
+| `nextFrameMs` | From applying the layout to an animation frame callback, when available |
+
+The per-request remainder `unattributedMs` includes unmeasured scheduling and
+transport, plus clock precision effects. It can be negative. A callback does
+not establish when the compositor presented the frame. Compare with diagnostics
+off when measuring perceived responsiveness.
 
 ## Storage and cleanup
 
