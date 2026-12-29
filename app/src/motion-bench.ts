@@ -25,9 +25,25 @@ const engine = new TreemapEngine(document.querySelector('#map')!, host,
 const pacing = new FramePacing();
 const phases = ['reflow', 'filter', 'hover'] as const;
 const samples = phases.map(() => new FramePacing());
-const width = document.querySelector('main')!.clientWidth;
-const height = document.querySelector('main')!.clientHeight;
-engine.resize(width, height, devicePixelRatio);
+const viewport = document.querySelector('main')!;
+const uhd = query.has('uhd');
+const width = uhd ? 1920 : viewport.clientWidth;
+const height = uhd ? 1080 : viewport.clientHeight;
+const dpr = uhd ? 2 : devicePixelRatio;
+engine.resize(width, height, dpr);
+// Fix both backing stores at 3840 x 2160 while fitting the preview to
+// the window. Resizing the preview must not change the rendering workload.
+if (uhd) {
+  const fit = () => {
+    const scale = Math.min(1, viewport.clientWidth / width, viewport.clientHeight / height);
+    for (const canvas of viewport.querySelectorAll('canvas')) {
+      canvas.style.transformOrigin = 'top left';
+      canvas.style.transform = 'scale(' + scale + ')';
+    }
+  };
+  new ResizeObserver(fit).observe(viewport);
+  fit();
+}
 const cols = Math.max(1, Math.round(Math.sqrt(count * width / Math.max(1, height))));
 const rows = Math.ceil(count / cols);
 
@@ -59,7 +75,7 @@ function summary(p: FramePacing) {
 }
 function report() {
   const title = (finished ? 'Complete' : document.hidden ? 'Paused' : phases[phase] ?? 'Ready') +
-    ' · ' + count + ' tiles · ' + width + ' × ' + height + ' @' + devicePixelRatio +
+    ' · ' + count + ' tiles · ' + width + ' × ' + height + ' @' + dpr +
     ' · ' + (engine.stats.gpu ? 'WebGL2' : 'Canvas 2D') + ' · ' + Math.floor(active / 1000) +
     ' / ' + duration / 1000 + ' s';
   output.textContent = [title, 'Total   ' + summary(pacing),

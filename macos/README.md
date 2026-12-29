@@ -119,11 +119,47 @@ precedence. Successful Trash moves remain available for Undo.
 
 ## Sustained animation test
 
+### Native window
+
+Build with `macos/build.sh` on the test Mac, then run
+`macos/test-motion.sh 1800` in a graphical login session. For a short
+sanity check, use `macos/test-motion.sh 30`. To build without launching,
+use `macos/test-motion.sh --build-only` and open
+`macos/build/TesseraMotion.app` in Finder. This test has its own app ID.
+It uses the production SwiftUI panels, WKWebView, Rust scanner and event
+monitor, with 400 disposable files in a new temporary directory. It
+cannot be pointed at your files. It moves a synthetic pointer every 80 ms,
+toggles a category once per second and changes a file every five seconds.
+The list stays open in modification order. If the revision is unchanged
+after three seconds, the test requests a directory refresh and counts it
+in `manualRefreshes`.
+
+The default is 1,800 foreground seconds. The window title shows elapsed
+foreground time. Switching away or hiding the window pauses the workload.
+The test stops after twice the requested duration plus 30 wall-clock seconds.
+Close the window to export an interrupted run. Check for Reduce Motion
+and keep window dimensions, display refresh, power and background load
+consistent for comparisons.
+
+A new `Motion-<UUID>` directory beside the test app receives `progress.json`
+every ten seconds and `report.json` on exit. An optional second argument
+specifies a new output directory. To summarize a report, run
+`python3 macos/Tools/summarize-layout.py path/to/report.json`.
+Check `motion.fullRun`, the recorded active time and revision count before
+comparing frame rates. Complete runs require the full foreground duration,
+at least 95% active animation coverage, refresh activity, native layout
+samples and no renderer errors. Completion alone makes no FPS guarantee.
+
+### Fixed rendering workload
+
 From `app`, run `npm run dev` and open
 `/motion-bench.html?seconds=180&tiles=400` on the local server. Keep the tab
 visible and its dimensions fixed. The synthetic map exercises the same painter
 and animation engine as the Mac app. It cycles through live layout transitions,
 age filters and hover every ten seconds. Add `&canvas` to force Canvas 2D.
+Add `&uhd` for a fixed 1920 × 1080 CSS viewport at 2× scale. Both backing
+stores are 3840 × 2160, and the preview scales to fit the window. Try 900
+tiles for two-line labels and 5,000 for dense geometry without labels.
 The benchmark is separate from the shipping bundle. It reads no files from a
 scan. Record the viewport, scale and GPU mode when comparing results.
 
@@ -136,6 +172,16 @@ Percentiles use 0.25 ms histogram bins capped at 250 ms. The maximum interval
 is exact. Compare the slowest full window, P95, P99 and runs above 25 ms
 with CPU draw cost. These measure callback cadence and command submission.
 Use Instruments to confirm presentation timing on a physical display.
+
+The `slowFrames` section analyzes up to 120 recent animation gaps above
+25 ms. It separates the preceding draw, synchronous decode and application
+of layout data, and any matching layout request in flight. Overlap is
+computed with callback start times on the page clock. Only unique matching
+request IDs in the same scan generation contribute native stage durations.
+Long tasks are included where supported. An absent field means the browser
+did not supply the data. A matching request alone cannot explain a stall.
+The traces have independent retention limits, so older gaps may outlive
+their layout records. Use `animationPacing` for session-wide totals.
 
 ## SSD scanning and measurement
 
