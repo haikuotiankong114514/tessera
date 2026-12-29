@@ -193,6 +193,10 @@ struct Content: View {
               ) { store.navigate(crumb.id) }.buttonStyle(.plain).lineLimit(1)
             }
             Spacer()
+            if store.listVisible {
+              Text(store.selectionSnapshot.summary)
+                .font(.caption).monospacedDigit().lineLimit(1).layoutPriority(1)
+            }
           }.font(.callout).padding(.horizontal, 14).padding(.vertical, 9)
           Divider()
           HSplitView {

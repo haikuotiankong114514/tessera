@@ -203,9 +203,14 @@ enum FinderAccess {
   @Published var generation: UInt32 = 0
   @Published var view: UInt32 = 0
   @Published var logical = false
-  @Published var selection = Set<UInt32>()
+  @Published var selection = Set<UInt32>() {
+    didSet { updateLoadedSelectionCount() }
+  }
   @Published var selected: Entry?
-  @Published var entries = [ListEntry]()
+  @Published var entries = [ListEntry]() {
+    didSet { updateLoadedSelectionCount() }
+  }
+  private var loadedSelectionCount = 0
   private var listRevision: UInt32?
   // A live refresh keeps a pending append. Hiding or changing size mode
   // cancels it and restores only the rows that were actually published.
@@ -1142,26 +1147,70 @@ enum FinderAccess {
       if response == .alertFirstButtonReturn { action() }
     }
   }
-  func remove(permanent: Bool) {
-    guard canDelete else { return }
-    let execute = { [weak self] in self?.performRemove(permanent: permanent) }
-    if permanent {
-      confirm(
-        title: tr("Delete permanently?", "永久删除？"),
-        body: tr(
-          "These selected items will be deleted immediately. This action cannot be undone.",
-          "所选项目将立即删除，此操作无法撤销。"), button: tr("Delete Permanently", "永久删除")
-      ) { execute() }
-    } else {
-      execute()
+  // Count loaded rows, including those scrolled out of view. Recompute only
+  // when one of the two published inputs changes, never on a render tick.
+  private func updateLoadedSelectionCount() {
+    loadedSelectionCount = 0
+    guard !selection.isEmpty else { return }
+    for entry in entries where selection.contains(entry.id) {
+      loadedSelectionCount += 1
+      if loadedSelectionCount == selection.count { break }
     }
   }
-  private func performRemove(permanent: Bool) {
+
+  struct SelectionSnapshot: Equatable {
+    let generation: UInt32
+    let view: UInt32
+    let ids: Set<UInt32>
+    let outsideList: Int?  // No pagination boundary when browsing the map alone.
+
+    var summary: String {
+      guard let outsideList else { return tr("\(ids.count) selected", "已选 \(ids.count) 项") }
+      return tr(
+        "\(ids.count) selected · \(outsideList) outside loaded rows",
+        "已选 \(ids.count) 项 · \(outsideList) 项未加载")
+    }
+
+    func needsConfirmation(permanent: Bool, alwaysConfirm: Bool = false) -> Bool {
+      permanent || alwaysConfirm || (outsideList ?? 0) > 0
+    }
+  }
+
+  var selectionSnapshot: SelectionSnapshot {
+    SelectionSnapshot(
+      generation: generation, view: view, ids: selection,
+      outsideList: listVisible ? selection.count - loadedSelectionCount : nil)
+  }
+
+  func remove(permanent: Bool, alwaysConfirm: Bool = false) {
+    guard canDelete else { return }
+    let request = selectionSnapshot
+    guard request.needsConfirmation(permanent: permanent, alwaysConfirm: alwaysConfirm) else {
+      performRemove(request, permanent: permanent)
+      return
+    }
+    let warning = permanent
+      ? tr("All selected items will be permanently deleted. This cannot be undone.",
+           "所有选中项将立即永久删除。此操作无法撤销。")
+      : tr("All selected items will move to Trash. You can undo this during the current scan.",
+           "所有选中项将移入废纸篓。可在当前扫描会话中撤销。")
+    confirm(
+      title: permanent ? tr("Delete permanently?", "永久删除？")
+        : tr("Move selected items to Trash?", "将所选项目移入废纸篓？"),
+      body: request.summary + "\n\n" + warning,
+      button: permanent ? tr("Delete Permanently", "永久删除") : tr("Move to Trash", "移入废纸篓")
+    ) { [weak self] in self?.performRemove(request, permanent: permanent) }
+  }
+  private func performRemove(_ request: SelectionSnapshot, permanent: Bool) {
+    guard selectionSnapshot == request else {
+      notice = tr("Selection changed. Review it and try again.", "选择范围已变化，请核对后重试。")
+      return
+    }
     guard canDelete, let core = handle else { return }
     operation = true
     changed()
-    let ids = Array(selection)
-    let gen = generation
+    let ids = Array(request.ids)
+    let gen = request.generation
     worker.async { [weak self] in
       var failures = [String]()
       var targets = [Entry]()
@@ -1205,8 +1254,10 @@ enum FinderAccess {
       DispatchQueue.main.async {
         guard let self, self.generation == gen else { return }
         self.operation = false
-        self.selection = []
-        self.selected = nil
+        if self.view == request.view && self.selection == request.ids {
+          self.selection = []
+          self.selected = nil
+        }
         if !undo.isEmpty { self.undoBatches.append(undo) }
         self.notice =
           failures.isEmpty

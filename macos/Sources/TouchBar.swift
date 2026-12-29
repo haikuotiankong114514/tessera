@@ -149,12 +149,6 @@ struct TouchBarAnchor: NSViewRepresentable {
     @objc func reveal() { store.reveal() }
     @objc func undo() { store.undo() }
     @objc func stop() { store.stop() }
-    @objc func trash() {
-      store.confirm(
-        title: tr("Move selected items to Trash?", "将所选项目移入废纸篓？"),
-        body: tr("You can undo this during the current scan session.", "可在当前扫描会话中撤销。"),
-        button: tr("Move to Trash", "移入废纸篓")
-      ) { self.store.remove(permanent: false) }
-    }
+    @objc func trash() { store.remove(permanent: false, alwaysConfirm: true) }
   }
 }

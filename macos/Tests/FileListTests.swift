@@ -2,7 +2,43 @@ import AppKit
 import SwiftUI
 
 extension NativeTests {
+  // Exercise confirmation policy with in-memory rows, without a scan or a sheet.
+  @MainActor static func testSelectionSnapshot() {
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    let row = ListEntry(id: 1, name: "one", disk: 1, logical: 1, dir: false)
+    let other = ListEntry(id: 2, name: "two", disk: 2, logical: 2, dir: false)
+    store.listVisible = true
+    store.entries = [row, other]
+    assert(store.selectionSnapshot.outsideList == 0)
+    store.select([1, 2])
+    let loaded = store.selectionSnapshot
+    assert(!loaded.needsConfirmation(permanent: false))
+    assert(loaded.needsConfirmation(permanent: true))
+    assert(loaded.needsConfirmation(permanent: false, alwaysConfirm: true))
+    store.entries.reverse()
+    assert(store.selectionSnapshot == loaded)
+    store.entries = [row]
+    let request = store.selectionSnapshot
+    assert(request.ids == [1, 2] && request.outsideList == 1)
+    assert(request.summary.contains("2") && request.summary.contains("1"))
+    assert(request.needsConfirmation(permanent: false))
+    assert(request.needsConfirmation(permanent: true))
+    store.select([1, 3])
+    assert(store.selectionSnapshot != request, "same counts but different IDs")
+    store.select([1, 2])
+    store.view = 5
+    assert(store.selectionSnapshot != request)
+    store.view = 0
+    store.generation &+= 1
+    assert(store.selectionSnapshot != request, "IDs may be reused after rescan")
+    store.listVisible = false
+    assert(store.selectionSnapshot.outsideList == nil && store.selection == [1, 2])
+    assert(!store.selectionSnapshot.needsConfirmation(permanent: false))
+  }
+
   @MainActor static func testFileList(in root: URL) throws {
+    testSelectionSnapshot()
     let fm = FileManager.default
     let folder = root.appendingPathComponent("table", isDirectory: true)
     let sub = folder.appendingPathComponent("inside", isDirectory: true)
@@ -115,6 +151,7 @@ extension NativeTests {
     try refresh()
     assert(store.entries[2].id == first.id && table.selectedRowIndexes == [2])
     assert(store.selection == [first.id, last.id])
+    assert(store.selectionSnapshot.outsideList == 1)
     let button = footer()
     assert(button.isEnabled)
     // A status refresh in flight must not eat the user's Load More action.
@@ -125,6 +162,7 @@ extension NativeTests {
     try wait { !store.listLoading && !store.pollBusy }
     layout()
     assert(table.numberOfRows == 201 && table.selectedRowIndexes == [2, 100])
+    assert(store.selectionSnapshot.outsideList == 0)
     _ = cell(100)  // the former button now represents an ordinary file
     let before = store.entries
     store.setLogical(false)
