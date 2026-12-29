@@ -93,8 +93,9 @@ the production engine, binary codec and simulated browser events.
 
 Use `macos/test.sh --local-only` to include the native ABI, file replacement,
 disposable deletion, symlink, cache and Touch Bar controller checks on a host
-without system Trash or file event delivery. This subset explicitly skips
-Trash/Undo and live event delivery. If the system refuses to install the
+without system Trash or file event delivery. A private directory stands in
+for Trash to test partial recovery, replaced files, redirected paths and
+name collisions. The local subset skips system Trash and live event delivery. If the system refuses to install the
 watcher, the status bar shows Manual refresh and the test requires a fresh
 scan with updated contents on return to that location.
 The default test command still requires both system integrations.
@@ -115,7 +116,9 @@ changed selection, folder or scan invalidates a pending confirmation.
 Batch removal validates selected items, excludes descendants of selected
 folders and checks each remaining target again. After partial failure, review
 the failed items left selected before retrying. A newer selection takes
-precedence. Successful Trash moves remain available for Undo.
+precedence. Undo requires the original directory and the same item in Trash.
+It preserves existing files at the destination and lets you retry failed items.
+If macOS provides no recovery path, use Finder to put the item back.
 
 ## Sustained animation test
 
@@ -288,8 +291,10 @@ The map's allocated and logical totals describe enumerated files. APFS clones,
 snapshots, shared capacity and unreadable directories can make these totals
 mismatch volume usage; the inspector shows capacity separately. Scanning works
 without Full Disk Access for selected folders. Scan and Cleanup Permissions
-checks the requested scan location before starting. Open it again from Help
-to add locations or authorize Finder. For a whole-disk scan, open Full Disk
+lists saved folders separately from verified access. Before scanning a saved
+folder or a child, Tessera checks the requested directory in the background.
+If access fails, the current scan stays open. Restore access and click Retry.
+Open setup again from Help to add locations or authorize Finder. For a whole-disk scan, open Full Disk
 Access from setup and use the add button to select Tessera from the copied
 folder path. Setup requests Finder automation only
 when you choose to authorize it. Empty Trash has a separate confirmation and

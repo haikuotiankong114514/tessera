@@ -202,6 +202,7 @@ struct ScanPermissionLocation: Identifiable {
 
 enum FolderAccessStatus {
   case unchecked, requesting, allowed, denied, unavailable
+  var failed: Bool { self == .denied || self == .unavailable }
 
   static func request(_ url: URL) -> FolderAccessStatus {
     let policy = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
@@ -287,7 +288,8 @@ enum FinderAccess {
   @Published private(set) var finderAccess: FinderAccess = .unchecked
   @Published private(set) var skipFinderAccess = false
   @Published private(set) var accessSetupNotice: String?
-  @Published private var folderAccessResults: [URL: FolderAccessStatus] = [:]
+  @Published private var folderAccessResults: [String: FolderAccessStatus] = [:]
+  private let scanAccessRead = LatestRead()
   @Published private var requestingFolder: URL?
   @Published private var mountedPermissionLocations: [ScanPermissionLocation] = []
   @Published var root: URL?
@@ -419,7 +421,7 @@ enum FinderAccess {
   var canGoBack: Bool { inMapLevel || !history.isEmpty }
   var canGoForward: Bool { !mapForward.isEmpty || !forward.isEmpty }
   var canGoUp: Bool { inMapLevel || up != nil }
-  var undoBatches = [[(original: URL, trash: URL, identity: FileIdentity)]]()
+  var undoBatches = [[TrashMove]]()
   var lastProgress: UInt64 = 0
   var scanFrames: UInt32 = 0
   private struct CachedScan {
@@ -459,8 +461,12 @@ enum FinderAccess {
 
   var canCancelAccessSetup: Bool { savedAccessScope != nil && !accessSetupBusy }
   var scanAccessReady: Bool {
-    if let pendingScan { return hasScanAccess(pendingScan, scope: accessScope) }
-    return accessScope == .fullDisk ? fullDiskAccess == true : !grantedFolders.isEmpty
+    if let pendingScan {
+      guard hasScanAccess(pendingScan, scope: accessScope) else { return false }
+      return !folderAccessStatus(pendingScan).failed
+    }
+    return accessScope == .fullDisk ? fullDiskAccess == true
+      : grantedFolders.contains { !folderAccessStatus($0).failed }
   }
   var canFinishAccessSetup: Bool {
     !accessSetupBusy && scanAccessReady && (finderAccess == .allowed || skipFinderAccess)
@@ -500,19 +506,21 @@ enum FinderAccess {
   }
 
   func folderAccessStatus(_ url: URL) -> FolderAccessStatus {
-    if requestingFolder == url { return .requesting }
-    if hasScanAccess(url.standardizedFileURL, scope: .folders) { return .allowed }
-    return folderAccessResults[url] ?? .unchecked
+    // A bookmark or a selected parent is not evidence that this folder is readable.
+    if requestingFolder?.path == url.path { return .requesting }
+    return folderAccessResults[url.path] ?? .unchecked
   }
 
   func requestFolderAccess(_ urls: [URL]) {
-    guard !accessSetupBusy else { return }
-    let remaining = urls.filter { folderAccessStatus($0) != .allowed }
-    guard !remaining.isEmpty else { return }
+    guard !accessSetupBusy, !urls.isEmpty else { return }
     accessSetupBusy = true
     Task { [weak self] in
       guard let self else { return }
-      for url in remaining {
+      for url in urls {
+        if url.path == "/" {
+          self.rememberFolderAccess([url])
+          continue
+        }
         self.requestingFolder = url
         let result = await withCheckedContinuation { continuation in
           self.worker.async {
@@ -520,8 +528,8 @@ enum FinderAccess {
             continuation.resume(returning: FolderAccessStatus.request(url))
           }
         }
-        self.folderAccessResults[url] = result
-        if result == .allowed { self.rememberFolderAccess([url]) }
+        self.folderAccessResults[url.path] = result
+        if result == .allowed { self.rememberFolderAccess([url], verified: true) }
       }
       self.requestingFolder = nil
       self.accessSetupBusy = false
@@ -550,6 +558,7 @@ enum FinderAccess {
       accessScope = resumingFullDiskSetup ? .fullDisk : savedAccessScope ?? .folders
       skipFinderAccess = preferences.bool(forKey: Self.skipFinderAccessKey)
       accessSetupPresented = resumingFullDiskSetup || savedAccessScope == nil
+        || (savedAccessScope == .folders && grantedFolders.isEmpty)
     }
     reloadVolumes()
     for name in [NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification] {
@@ -728,6 +737,7 @@ enum FinderAccess {
 
   func start(_ url: URL, force: Bool = false) {
     guard !operation else { return }
+    scanAccessRead.cancel()
     let location = url.standardizedFileURL.resolvingSymlinksInPath()
     if requireAccessSetup {
       if savedAccessScope == .fullDisk && volumeState == .loading && !accessSetupPresented {
@@ -758,7 +768,33 @@ enum FinderAccess {
         openAccessSetup()
         return
       }
+      // Probe only the requested scan root, never every restored bookmark.
+      // A slow or denied open must not block the UI or displace the current scan.
+      if hasScanAccess(location, scope: .folders) {
+        guard force || location != root else { return }
+        scanAccessRead.run(on: .global(qos: .userInitiated)) {
+          FolderAccessStatus.request(location)
+        } publish: { [weak self] result in
+          guard let self, !self.operation else { return }
+          self.folderAccessResults[location.path] = result
+          guard result == .allowed else {
+            self.pendingScan = location
+            self.pendingScanForce = force
+            self.accessSetupNotice = result == .denied
+              ? tr("Access denied. Select the folder again.", "访问被拒绝，请重新选择文件夹。")
+              : tr("Folder unavailable. Check the location and try again.", "文件夹不可用，请检查位置后重试。")
+            self.openAccessSetup()
+            return
+          }
+          self.beginScan(location, force: force)
+        }
+        return
+      }
     }
+    beginScan(location, force: force)
+  }
+
+  private func beginScan(_ location: URL, force: Bool) {
     guard force || location != root else { return }
     let restored = force ? nil : takeCache(for: location)
     cancelListRead()
@@ -869,6 +905,7 @@ enum FinderAccess {
     }
   }
   func stop() {
+    scanAccessRead.cancel()
     if let handle {
       handle.cancel()
     } else if isScanning {
@@ -1478,6 +1515,7 @@ enum FinderAccess {
     }
   }
   func openAccessSetup() {
+    scanAccessRead.cancel()
     accessSetupPresented = true
     refreshAccessSetup()
   }
@@ -1493,6 +1531,7 @@ enum FinderAccess {
   }
 
   func cancelPendingScan() {
+    scanAccessRead.cancel()
     pendingScan = nil
     pendingScanForce = false
   }
@@ -1595,11 +1634,11 @@ enum FinderAccess {
       guard let self else { return }
       self.accessSetupBusy = false
       guard response == .OK else { return }
-      self.rememberFolderAccess(panel.urls)
+      self.requestFolderAccess(panel.urls)
     }
   }
 
-  func rememberFolderAccess(_ urls: [URL]) {
+  func rememberFolderAccess(_ urls: [URL], verified: Bool = false) {
     accessSetupNotice = nil
     var bookmarks = preferences.array(forKey: Self.folderBookmarksKey) as? [Data] ?? []
     for url in urls {
@@ -1609,6 +1648,7 @@ enum FinderAccess {
           "Choose Full Disk Access to scan the startup disk.", "扫描启动磁盘请选择完全磁盘访问权限。")
         continue
       }
+      if verified { folderAccessResults[location.path] = .allowed }
       guard !hasScanAccess(location, scope: .folders) else { continue }
       _ = url.startAccessingSecurityScopedResource()
       grantedFolders.append(location)
@@ -1823,7 +1863,8 @@ enum FinderAccess {
     worker.async { [weak self] in
       var failures = RemovalFailures()
       var entries = [Entry]()
-      var undo = [(original: URL, trash: URL, identity: FileIdentity)]()
+      var undo = [TrashMove]()
+      var untracked = 0
       let decoder = JSONDecoder()
       for id in request.ids {
         let data = unpack(ts_validate(core.pointer, id))
@@ -1858,12 +1899,18 @@ enum FinderAccess {
           }
           if permanent {
             try SecureRemoval.remove(entry)
-          } else if let result = try trash(entry.url) {
-            undo.append((entry.url, result, identity))
+          } else {
+            let parent = try TrashMove.parentIdentity(of: entry.url)
+            if let result = try trash(entry.url) {
+              undo.append(TrashMove(original: entry.url, trash: result, identity: identity, parent: parent))
+            } else {
+              // The move succeeded. Retrying could trash a new item at that path.
+              untracked += 1
+            }
           }
         } catch { failures.record(entry.id, name: entry.name, reason: error.localizedDescription) }
       }
-      DispatchQueue.main.async { [weak self, failures, undo, parents] in
+      DispatchQueue.main.async { [weak self, failures, undo, parents, untracked] in
         guard let self, self.generation == request.generation else { return }
         let unchanged = self.view == request.view && self.mapLevel == request.mapLevel
           && self.selectionVersion == version && self.selection == request.ids
@@ -1873,12 +1920,20 @@ enum FinderAccess {
           else { self.select(Array(failures.ids)) }
         }
         if !undo.isEmpty { self.undoBatches.append(undo) }
-        self.notice =
-          failures.ids.isEmpty
-          ? (permanent
+        var messages = [String]()
+        if !failures.ids.isEmpty { messages.append(failures.summary(reselected: unchanged)) }
+        if untracked > 0 {
+          messages.append(tr(
+            "\(untracked) moved to Trash without a restore path. Use Finder to put them back.",
+            "\(untracked) 项已移入废纸篓，但系统未返回恢复路径，请用访达放回。"))
+        }
+        if messages.isEmpty {
+          self.notice = permanent
             ? tr("Deleted selected items.", "已删除所选项目。")
-            : tr("Moved to Trash. Undo is available for this scan session.", "已移入废纸篓，可在当前扫描会话中撤销。"))
-          : failures.summary(reselected: unchanged)
+            : tr("Moved to Trash. Undo is available for this scan session.", "已移入废纸篓，可在当前扫描会话中撤销。")
+        } else {
+          self.notice = messages.joined(separator: "\n")
+        }
         self.dirty.formUnion(parents)
         self.flushDirty()
         self.changed()
@@ -1892,39 +1947,25 @@ enum FinderAccess {
     let gen = generation
     worker.async { [weak self] in
       var failures = [String]()
-      var remaining = [(original: URL, trash: URL, identity: FileIdentity)]()
+      var remaining = [TrashMove]()
+      var restored = Set<URL>()
       for item in batch {
         do {
-          var meta = stat()
-          if lstat(item.original.path, &meta) == 0 {
-            throw NSError(
-              domain: "Tessera", code: 1,
-              userInfo: [
-                NSLocalizedDescriptionKey: tr(
-                  "An item already exists at the original location.", "原位置已有同名项目。")
-              ])
-          }
-          guard lstat(item.trash.path, &meta) == 0, meta.st_ino == item.identity.inode,
-            meta.st_dev == item.identity.device
-          else {
-            throw NSError(
-              domain: "Tessera", code: 2,
-              userInfo: [NSLocalizedDescriptionKey: reasonText("staleTarget")])
-          }
-          try FileManager.default.moveItem(at: item.trash, to: item.original)
+          try item.restore()
+          restored.insert(item.original.deletingLastPathComponent())
         } catch {
           failures.append(item.original.lastPathComponent + ": " + error.localizedDescription)
           remaining.append(item)
         }
       }
-      DispatchQueue.main.async {
+      DispatchQueue.main.async { [weak self, remaining, failures, restored] in
         guard let self, self.generation == gen else { return }
         self.operation = false
         if !remaining.isEmpty { self.undoBatches.append(remaining) }
         self.notice =
           failures.isEmpty
           ? tr("Restored from Trash.", "已从废纸篓恢复。") : failures.joined(separator: "\n")
-        for item in batch { self.dirty.insert(item.original.deletingLastPathComponent()) }
+        self.dirty.formUnion(restored)
         self.flushDirty()
         self.changed()
       }
@@ -1980,6 +2021,53 @@ enum FinderAccess {
   }
 }
 extension Notification.Name { static let tesseraState = Notification.Name("TesseraState") }
+
+struct TrashMove {
+  let original, trash: URL
+  let identity, parent: FileIdentity
+
+  private static func openParent(of file: URL) throws -> Int32 {
+    // Foundation can shorten /private/var to /var. Do not resolve arbitrary links.
+    let path = file.deletingLastPathComponent().path
+    let alias = ["/var", "/tmp", "/etc"].contains { path == $0 || path.hasPrefix($0 + "/") }
+    let fd = open(alias ? "/private" + path : path, O_SEARCH | O_NOFOLLOW_ANY | O_CLOEXEC)
+    guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    return fd
+  }
+
+  static func parentIdentity(of file: URL) throws -> FileIdentity {
+    let fd = try openParent(of: file)
+    defer { Darwin.close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    return FileIdentity(device: info.st_dev, inode: info.st_ino)
+  }
+
+  func restore() throws {
+    // Pin both directories across validation and rename. A new folder at
+    // the old pathname must not receive the user's files.
+    let destination = try Self.openParent(of: original)
+    defer { Darwin.close(destination) }
+    let source = try Self.openParent(of: trash)
+    defer { Darwin.close(source) }
+    var info = stat()
+    guard fstat(destination, &info) == 0, info.st_dev == parent.device, info.st_ino == parent.inode,
+      fstatat(source, trash.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0,
+      info.st_dev == identity.device, info.st_ino == identity.inode
+    else {
+      throw NSError(domain: "Tessera", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: reasonText("staleTarget")])
+    }
+    // Enforce non-replacement in the rename itself, even for dangling links.
+    if renameatx_np(source, trash.lastPathComponent, destination, original.lastPathComponent,
+                    UInt32(RENAME_EXCL)) != 0 {
+      let code = errno
+      guard code == EEXIST else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+      throw NSError(domain: "Tessera", code: 1, userInfo: [NSLocalizedDescriptionKey: tr(
+        "An item already exists at the original location.", "原位置已有同名项目。")])
+    }
+  }
+}
 
 /// Descriptor-relative recursive deletion: never traverses symlink targets and
 /// rechecks the scanned root identity after opening its parent and directory.

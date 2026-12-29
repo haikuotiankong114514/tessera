@@ -64,6 +64,7 @@ import Foundation
       )
       return
     }
+    try testTrashUndoSafety(in: root)
     try testBatchRemoval(in: root)
     try testAccessSetup(in: root)
     let fixture = root.appendingPathComponent("fixture.txt")
@@ -726,6 +727,7 @@ import Foundation
     setupStore.close()
     let reopened = Store(requireAccessSetup: true, preferences: preferences)
     assert(!reopened.accessSetupPresented && reopened.skipFinderAccess)
+    assert(reopened.folderAccessStatus(first) == .unchecked, "restored bookmarks need a fresh check")
     let new = root.appendingPathComponent("authorized-neighbor", isDirectory: true)
     reopened.start(new)
     assert(reopened.accessSetupPresented && reopened.handle == nil,
@@ -735,7 +737,34 @@ import Foundation
     assert(reopened.pendingScan == nil && !reopened.accessSetupPresented)
     reopened.start(first)
     try wait { reopened.status.done }
+    let child = other.resolvingSymlinksInPath().appendingPathComponent("missing-child", isDirectory: true)
+    assert(reopened.folderAccessStatus(child) == .unchecked)
+    reopened.start(child)
+    try wait { reopened.accessSetupPresented && !reopened.accessSetupBusy }
+    assert(reopened.root?.lastPathComponent == "authorized", "a failed open must preserve the old scan")
+    assert(!reopened.canFinishAccessSetup && reopened.folderAccessStatus(child) == .unavailable)
+    try fm.createDirectory(at: child, withIntermediateDirectories: false)
+    reopened.requestFolderAccess([child])
+    try wait { !reopened.accessSetupBusy }
+    assert(reopened.canFinishAccessSetup)
+    reopened.finishAccessSetup()
+    try wait { reopened.root?.lastPathComponent == "missing-child" && reopened.status.done }
+    try fm.removeItem(at: child)
+    reopened.rescan()
+    try wait { reopened.accessSetupPresented && !reopened.accessSetupBusy }
+    assert(!reopened.canFinishAccessSetup && reopened.folderAccessStatus(child) == .unavailable)
+    reopened.cancelAccessSetup()
     reopened.close()
+    try fm.createDirectory(at: child, withIntermediateDirectories: false)
+    let retry = Store(requireAccessSetup: true, preferences: preferences)
+    retry.requestFolderAccess([child])
+    try wait { !retry.accessSetupBusy }
+    assert(retry.folderAccessStatus(child) == .allowed)
+    try fm.removeItem(at: child)
+    retry.requestFolderAccess([child])
+    try wait { !retry.accessSetupBusy }
+    assert(retry.folderAccessStatus(child) == .unavailable, "explicit retries must bypass cached successes")
+    retry.close()
 
     preferences.set(true, forKey: "tessera.fullDiskSetupPending.v2")
     let resumed = Store(requireAccessSetup: true, preferences: preferences)
@@ -744,6 +773,11 @@ import Foundation
     resumed.cancelAccessSetup()
     assert(!resumed.accessSetupPresented && resumed.accessScope == .folders)
     assert(!preferences.bool(forKey: "tessera.fullDiskSetupPending.v2"))
+    preferences.removeObject(forKey: "tessera.grantedFolders.v1")
+    let expired = Store(requireAccessSetup: true, preferences: preferences)
+    assert(expired.accessSetupPresented && !expired.canFinishAccessSetup,
+      "a saved folder scope alone cannot replace missing bookmarks")
+    expired.close()
   }
 }
 
@@ -863,5 +897,83 @@ extension NativeTests {
       try wait { !store.operation }
       assert(store.selection == (returnToOriginal ? Set(both) : [other]))
     }
+  }
+}
+
+extension NativeTests {
+  @MainActor static func testTrashUndoSafety(in root: URL) throws {
+    let fm = FileManager.default
+    let fixture = root.appendingPathComponent("undo-safety", isDirectory: true)
+    let base = fixture.appendingPathComponent("scan", isDirectory: true)
+    let folder = base.appendingPathComponent("folder", isDirectory: true)
+    let sink = fixture.appendingPathComponent("sink", isDirectory: true)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: fixture) }
+    try fm.createDirectory(at: sink, withIntermediateDirectories: false)
+    let payload = folder.appendingPathComponent("payload")
+    let moved = sink.appendingPathComponent("payload")
+    let other = base.appendingPathComponent("other")
+    let unmapped = base.appendingPathComponent("unmapped")
+    try Data([1]).write(to: payload)
+    try Data([2]).write(to: other)
+    try Data([3]).write(to: unmapped)
+
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.moveToTrash = { url in
+      let target = sink.appendingPathComponent(url.lastPathComponent)
+      try FileManager.default.moveItem(at: url, to: target)
+      return url.lastPathComponent == "unmapped" ? nil : target
+    }
+    store.start(base)
+    try wait { store.status.done && !store.pollBusy }
+    store.monitor?.stop()
+    let core = store.handle!
+    let entries = try decode([Entry].self, ts_children(core.pointer, 0, 0, false))
+    let parent = entries.first { $0.name == "folder" }!
+    let child = try decode([Entry].self, ts_children(core.pointer, parent.id, 0, false))[0]
+    store.select(entries.filter { !$0.dir }.map(\.id) + [child.id])
+    store.remove(permanent: false)
+    try wait { !store.operation }
+    assert(store.selection.isEmpty && store.canUndo)
+    assert(store.notice?.contains(tr("Finder", "访达")) == true)
+    assert(!fm.fileExists(atPath: unmapped.path) && fm.fileExists(atPath: moved.path))
+
+    func undo() throws {
+      assert(store.canUndo)
+      store.undo()
+      try wait { !store.operation }
+    }
+    // Even a link pointing to the original directory is not a safe destination.
+    let saved = fixture.appendingPathComponent("saved")
+    try fm.moveItem(at: folder, to: saved)
+    try fm.createSymbolicLink(at: folder, withDestinationURL: saved)
+    try undo()
+    assert(fm.fileExists(atPath: moved.path) && !fm.fileExists(atPath: payload.path))
+    assert((try? Data(contentsOf: other)) == Data([2]))
+    assert(store.undoBatches.last?.count == 1)
+
+    try fm.removeItem(at: folder)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    try undo()
+    assert(fm.fileExists(atPath: moved.path) && !fm.fileExists(atPath: payload.path))
+    try fm.removeItem(at: folder)
+    try fm.moveItem(at: saved, to: folder)
+    try Data([4]).write(to: payload)
+    try undo()
+    assert((try? Data(contentsOf: payload)) == Data([4]) && fm.fileExists(atPath: moved.path))
+    try fm.removeItem(at: payload)
+
+    // A replacement at the private Trash path must also survive untouched.
+    let original = sink.appendingPathComponent("saved")
+    try fm.moveItem(at: moved, to: original)
+    try Data([5]).write(to: moved)
+    try undo()
+    assert(!fm.fileExists(atPath: payload.path) && (try? Data(contentsOf: moved)) == Data([5]))
+    try fm.removeItem(at: moved)
+    try fm.moveItem(at: original, to: moved)
+    try undo()
+    assert(!store.canUndo && (try? Data(contentsOf: payload)) == Data([1]))
+    assert(!fm.fileExists(atPath: unmapped.path))
   }
 }

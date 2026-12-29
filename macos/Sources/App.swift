@@ -355,7 +355,7 @@ struct Content: View {
                 }.buttonStyle(.plain).help(folder.url.path)
               }
             } label: {
-              Label(tr("Allowed Folders", "已允许的文件夹"), systemImage: "folder.badge.checkmark")
+              Label(tr("Saved Folders", "已保存的文件夹"), systemImage: "folder")
             }
           }
         }
@@ -653,7 +653,7 @@ struct AccessSetup: View {
 
   private func folderStatus(_ status: FolderAccessStatus) -> String {
     switch status {
-    case .unchecked: return tr("Not requested", "未请求")
+    case .unchecked: return tr("Not checked", "未检查")
     case .requesting: return tr("Waiting for macOS", "等待系统确认")
     case .allowed: return tr("Authorized", "已允许")
     case .denied: return tr("Denied", "已拒绝")
@@ -664,7 +664,8 @@ struct AccessSetup: View {
   private func folderRequests(_ locations: [ScanPermissionLocation]) -> some View {
     let pending = locations.filter { store.folderAccessStatus($0.url) != .allowed }
     let approved = store.accessScope == .fullDisk
-      ? locations.count - pending.count : store.grantedFolders.count
+      ? locations.count - pending.count
+      : store.grantedFolders.filter { store.folderAccessStatus($0) == .allowed }.count
     return VStack(alignment: .leading, spacing: 10) {
       if let current = pending.first(where: { store.folderAccessStatus($0.url) == .requesting }) {
         Text(tr("Waiting for macOS to confirm \(current.name).",
@@ -813,6 +814,10 @@ struct AccessSetup: View {
           Text(tr("Waiting to scan \(name)", "待扫描：\(name)"))
             .lineLimit(1).foregroundStyle(.secondary).help(location.path)
           Spacer()
+          if store.folderAccessStatus(location).failed {
+            Button(tr("Retry", "重试")) { store.requestFolderAccess([location]) }
+              .disabled(store.accessSetupBusy)
+          }
           Button(tr("Cancel This Scan", "取消这次扫描")) { store.cancelPendingScan() }
             .buttonStyle(.link).disabled(store.accessSetupBusy)
         }
