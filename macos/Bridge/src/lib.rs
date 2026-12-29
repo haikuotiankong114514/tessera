@@ -14,7 +14,7 @@ use std::{
 };
 use tessera_core::{
     NodeFlags, NodeId, SharedTree, Tree,
-    layout::{self, LayoutEngine, LayoutRequest, RootExtras, SizeMode},
+    layout::{self, LayoutEngine, LayoutRequest, RootExtras, SizeFit, SizeMode},
     scan::{self, ScanOptions, ScanProgress},
     totals::TotalsCache,
 };
@@ -31,6 +31,23 @@ struct Session {
     totals: Mutex<TotalsCache>,
     started: Instant,
 }
+impl Session {
+    fn new(tree: Tree) -> Self {
+        Self {
+            tree: tree.into_shared(),
+            progress: ScanProgress::new(),
+            done: AtomicBool::new(false),
+            rev: AtomicU32::new(0),
+            elapsed: AtomicU64::new(0),
+            previous: Mutex::new(Vec::new()),
+            error: Mutex::new(None),
+            engine: Mutex::new(LayoutEngine::new()),
+            totals: Mutex::new(TotalsCache::new()),
+            started: Instant::now(),
+        }
+    }
+}
+
 struct Handle(Arc<Session>);
 #[repr(C)]
 pub struct Buffer {
@@ -77,18 +94,7 @@ pub unsafe extern "C" fn ts_create(
     threads: u32,
 ) -> *mut std::ffi::c_void {
     let path = Path::new(OsStr::from_bytes(unsafe { bytes(path, len) })).to_path_buf();
-    let s = Arc::new(Session {
-        tree: Tree::for_path(&path).into_shared(),
-        progress: ScanProgress::new(),
-        done: AtomicBool::new(false),
-        rev: AtomicU32::new(0),
-        elapsed: AtomicU64::new(0),
-        previous: Mutex::new(Vec::new()),
-        error: Mutex::new(None),
-        engine: Mutex::new(LayoutEngine::new()),
-        totals: Mutex::new(TotalsCache::new()),
-        started: Instant::now(),
-    });
+    let s = Arc::new(Session::new(Tree::for_path(&path)));
     let worker = s.clone();
     if let Err(error) = std::thread::Builder::new()
         .name("tessera-scan".into())
@@ -201,6 +207,42 @@ pub unsafe extern "C" fn ts_layout(
     logical: bool,
     force: bool,
 ) -> Buffer {
+    unsafe {
+        ts_layout_map(
+            h,
+            view,
+            width,
+            height,
+            logical,
+            force,
+            std::ptr::null(),
+            0,
+            false,
+            std::ptr::null(),
+        )
+    }
+}
+
+/// Map layout with optional group drill-down and measured folder labels.
+/// An empty level still uses the core's group-area cap, unlike a plain view.
+///
+/// # Safety
+/// `h` is null or a live session handle, not concurrently released. Non-null
+/// `hide` and `fit` must be readable for `count` u32s and ten f32s respectively
+/// for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_layout_map(
+    h: *const std::ffi::c_void,
+    view: u32,
+    width: f32,
+    height: f32,
+    logical: bool,
+    force: bool,
+    hide: *const u32,
+    count: usize,
+    in_level: bool,
+    fit: *const f32,
+) -> Buffer {
     let Some(s) = (unsafe { session(h.cast()) }) else {
         return Buffer::new(vec![]);
     };
@@ -210,18 +252,61 @@ pub unsafe extern "C" fn ts_layout(
         || height <= 0.
         || width > 16384.
         || height > 16384.
+        || count > 100_000
+        || (count > 0 && (!in_level || hide.is_null()))
     {
         return Buffer::new(vec![]);
     }
-    let t = s.tree.read().unwrap_or_else(|e| e.into_inner());
+    let hidden = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(hide, count) }
+    };
+    // Only live children of this view are considered by layout_level.
+    // IDs that moved or vanished during a live refresh are harmless.
+    if hidden.first() == Some(&0)
+        || hidden
+            .last()
+            .is_some_and(|&id| id >= layout::ids::GROUP_BIT)
+        || !hidden.is_sorted_by(|a, b| a < b)
+    {
+        return Buffer::new(vec![]);
+    }
     let mut req = LayoutRequest::new(NodeId(view), width, height);
     req.size_mode = mode(logical);
-    let data = s.engine.lock().unwrap_or_else(|e| e.into_inner()).layout(
-        &t,
-        &req,
-        RootExtras::default(),
-        s.rev.load(Relaxed),
-    );
+    if let Some(metrics) = unsafe { fit.cast::<[f32; 10]>().as_ref() } {
+        let [digit, dot, space, bytes, kb, mb, gb, tb, inset, height] = *metrics;
+        if digit <= 0.0 || height <= 0.0 || !metrics.iter().all(|v| (0.0..=512.0).contains(v)) {
+            return Buffer::new(vec![]);
+        }
+        // Match fluentLayout in app/src/lib/treemap/motion.ts. All other
+        // defaults are shared by the classic and band folder styles.
+        req.style.pad = 5.0;
+        req.style.header = 24.0;
+        req.style.min_height = 33.0;
+        req.style.size_fit = Some(SizeFit {
+            digit,
+            dot,
+            space,
+            units: [bytes, kb, mb, gb, tb],
+            inset,
+            height,
+        });
+    }
+    let t = s.tree.read().unwrap_or_else(|e| e.into_inner());
+    let data = s
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .layout_level(
+            &t,
+            &req,
+            in_level.then_some(hidden),
+            RootExtras::default(),
+            s.rev.load(Relaxed),
+            None,
+        );
+    drop(t);
     let mut previous = s.previous.lock().unwrap_or_else(|e| e.into_inner());
     if !force && layout::same_picture(&previous, &data, 0.5) {
         return Buffer::new(vec![]);
@@ -630,6 +715,181 @@ pub unsafe extern "C" fn ts_categories(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FIT: [f32; 10] = [7., 3., 3., 30., 14., 17., 15., 13., 16., 45.];
+
+    fn unpack_layout(buf: Buffer) -> Option<layout::Decoded> {
+        let decoded = (buf.len != 0)
+            .then(|| layout::decode(unsafe { std::slice::from_raw_parts(buf.ptr, buf.len) }));
+        unsafe { ts_free(buf) };
+        decoded.map(Result::unwrap)
+    }
+
+    fn map(
+        handle: &Handle,
+        view: NodeId,
+        logical: bool,
+        force: bool,
+        level: Option<&[u32]>,
+        fit: Option<&[f32; 10]>,
+    ) -> Option<layout::Decoded> {
+        let ids = level.unwrap_or_default();
+        let hide = if ids.is_empty() {
+            std::ptr::null()
+        } else {
+            ids.as_ptr()
+        };
+        unpack_layout(unsafe {
+            ts_layout_map(
+                std::ptr::from_ref(handle).cast(),
+                view.0,
+                800.,
+                600.,
+                logical,
+                force,
+                hide,
+                ids.len(),
+                level.is_some(),
+                fit.map_or(std::ptr::null(), |f| f.as_ptr()),
+            )
+        })
+    }
+
+    #[test]
+    fn empty_and_nested_levels_reveal_every_group_member_once() {
+        let mut tree = Tree::new(b"root");
+        let dir = tree.add_child(NodeId::ROOT, b"photos", 0, 0, NodeFlags::DIR);
+        let ids: Vec<_> = (0..1300)
+            .map(|_| {
+                tree.add_child(dir, b"shot.png", 4096, 4096, NodeFlags::NONE)
+                    .0
+            })
+            .collect();
+        let handle = Handle(Arc::new(Session::new(tree)));
+        let plain = map(&handle, dir, false, true, None, Some(&FIT)).unwrap();
+        assert_eq!(plain.records.len(), 1);
+        assert_eq!(plain.records[0].kind, layout::kind::GROUP);
+        assert_eq!(plain.records[0].count as usize, ids.len());
+
+        // The first level has an explicitly empty hide list. Each subsequent
+        // level hides the union of top-level IDs from every previous one.
+        let mut hidden = Vec::new();
+        let mut depth = 0;
+        while hidden.len() < ids.len() {
+            let page = map(&handle, dir, false, false, Some(&hidden), Some(&FIT)).unwrap();
+            assert_eq!(page.view, dir.0);
+            let before = hidden.len();
+            let mut remaining = 0;
+            for r in page.records {
+                if r.kind == layout::kind::GROUP {
+                    assert_eq!(r.target, dir.0);
+                    remaining = r.count as usize;
+                } else {
+                    assert_eq!(r.kind, layout::kind::FILE);
+                    hidden.push(r.id);
+                }
+            }
+            assert!(hidden.len() > before);
+            hidden.sort_unstable();
+            assert!(hidden.is_sorted_by(|a, b| a < b));
+            assert_eq!(hidden.len() + remaining, ids.len());
+            depth += 1;
+        }
+        assert!(depth >= 2);
+        assert_eq!(hidden, ids);
+        let empty = map(&handle, dir, false, true, Some(&hidden), Some(&FIT)).unwrap();
+        assert!(empty.records.is_empty());
+    }
+
+    #[test]
+    fn band_measures_the_displayed_unit_and_preserves_the_classic_api() {
+        let mut tree = Tree::new(b"root");
+        let root = NodeId::ROOT;
+        for _ in 0..24 {
+            let d = tree.add_child(root, b"folder", 0, 0, NodeFlags::DIR);
+            for _ in 0..2 {
+                tree.add_child(d, b"data", 768 << 10, 768 << 20, NodeFlags::NONE);
+            }
+        }
+        let handle = Handle(Arc::new(Session::new(tree)));
+        let old = unpack_layout(unsafe {
+            ts_layout(
+                std::ptr::from_ref(&handle).cast(),
+                root.0,
+                800.,
+                600.,
+                false,
+                true,
+            )
+        })
+        .unwrap();
+        assert!(old.records.iter().any(|r| r.header == 21));
+        assert!(map(&handle, root, false, false, None, None).is_none());
+        assert_eq!(map(&handle, root, false, true, None, None).unwrap(), old);
+
+        let band = map(&handle, root, false, false, None, Some(&FIT)).unwrap();
+        assert!(band.records.iter().any(|r| r.header == 24));
+        assert!(map(&handle, root, false, false, None, Some(&FIT)).is_none());
+        let mut wide = FIT;
+        wide[5] = 400.; // Only the MB unit changes. Logical sizes use GB.
+        let disk = map(&handle, root, false, false, None, Some(&wide)).unwrap();
+        let logical = map(&handle, root, true, false, None, Some(&wide)).unwrap();
+        let folders = |page: &layout::Decoded| {
+            page.records
+                .iter()
+                .filter(|r| matches!(r.kind, layout::kind::DIR | layout::kind::DIR_LEAF))
+                .count()
+        };
+        assert!(folders(&disk) < folders(&band));
+        assert_eq!(folders(&logical), folders(&band));
+    }
+
+    #[test]
+    fn rejects_malformed_inputs_without_poisoning_the_last_picture() {
+        let mut tree = Tree::new(b"root");
+        let root = NodeId::ROOT;
+        let gone = tree.add_child(root, b"gone", 1, 1, NodeFlags::NONE);
+        assert!(tree.mark_deleted(gone));
+        let live = tree.add_child(root, b"live", 1, 1, NodeFlags::NONE);
+        let handle = Handle(Arc::new(Session::new(tree)));
+        let level = map(&handle, root, false, true, Some(&[gone.0, 999]), Some(&FIT)).unwrap();
+        assert_eq!(level.records.len(), 1);
+        assert_eq!(level.records[0].id, live.0);
+
+        for invalid in [&[0][..], &[1, 1], &[2, 1], &[layout::ids::GROUP_BIT]] {
+            assert!(map(&handle, root, false, true, Some(invalid), None).is_none());
+        }
+        let oversized: Vec<_> = (1..=100_001).collect();
+        assert!(map(&handle, root, false, true, Some(&oversized), None).is_none());
+        for (index, value) in [
+            (0, 0.),
+            (1, -1.),
+            (4, f32::NAN),
+            (7, f32::INFINITY),
+            (8, 513.),
+            (9, 0.),
+        ] {
+            let mut bad = FIT;
+            bad[index] = value;
+            assert!(map(&handle, root, false, true, None, Some(&bad)).is_none());
+        }
+        let missing = unsafe {
+            ts_layout_map(
+                std::ptr::from_ref(&handle).cast(),
+                root.0,
+                800.,
+                600.,
+                false,
+                true,
+                std::ptr::null(),
+                1,
+                true,
+                std::ptr::null(),
+            )
+        };
+        assert!(unpack_layout(missing).is_none());
+        assert!(map(&handle, root, false, false, Some(&[]), Some(&FIT)).is_none());
+    }
 
     #[test]
     fn pages_match_full_sort_and_report_the_live_total() {
