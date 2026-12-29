@@ -1,5 +1,5 @@
 //! C ABI for the native shell. The full tree and layout caches stay in Rust.
-//! All calls except cancel/release run on the shell's serial worker queue.
+//! Calls run on the shell's serial worker queue except cancellation, search clear and release.
 #![cfg(target_os = "macos")]
 use serde_json::{Value, json};
 use std::{
@@ -13,10 +13,12 @@ use std::{
     time::Instant,
 };
 use tessera_core::{
-    NodeFlags, NodeId, SharedTree, Tree,
+    NodeFlags, NodeId, SharedTree, Tree, age,
     layout::{self, LayoutEngine, LayoutRequest, RootExtras, SizeFit, SizeMode},
     scan::{self, ScanOptions, ScanProgress},
+    search::{self, Hits, Query},
     totals::TotalsCache,
+    wtf8,
 };
 
 struct Session {
@@ -29,6 +31,9 @@ struct Session {
     previous: Mutex<Vec<u8>>,
     engine: Mutex<LayoutEngine>,
     totals: Mutex<TotalsCache>,
+    search_seq: AtomicU32,
+    search: Mutex<Option<Arc<SearchSnapshot>>>,
+    order: Mutex<Option<PageOrder>>,
     started: Instant,
 }
 impl Session {
@@ -43,6 +48,9 @@ impl Session {
             error: Mutex::new(None),
             engine: Mutex::new(LayoutEngine::new()),
             totals: Mutex::new(TotalsCache::new()),
+            search_seq: AtomicU32::new(0),
+            search: Mutex::new(None),
+            order: Mutex::new(None),
             started: Instant::now(),
         }
     }
@@ -136,6 +144,7 @@ pub unsafe extern "C" fn ts_create(
 pub unsafe extern "C" fn ts_cancel(h: *const std::ffi::c_void) {
     if let Some(s) = unsafe { session(h.cast()) } {
         s.progress.cancel();
+        s.clear_search();
     }
 }
 /// # Safety
@@ -294,6 +303,11 @@ pub unsafe extern "C" fn ts_layout_map(
         });
     }
     let t = s.tree.read().unwrap_or_else(|e| e.into_inner());
+    let current = s.active_search();
+    let hits = current
+        .as_ref()
+        .filter(|r| r.hits.mode == req.size_mode)
+        .map(|r| &r.hits);
     let data = s
         .engine
         .lock()
@@ -304,7 +318,7 @@ pub unsafe extern "C" fn ts_layout_map(
             in_level.then_some(hidden),
             RootExtras::default(),
             s.rev.load(Relaxed),
-            None,
+            hits,
         );
     drop(t);
     let mut previous = s.previous.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,6 +342,145 @@ pub unsafe extern "C" fn ts_tile_name(h: *const std::ffi::c_void, id: u32) -> Bu
         return Buffer::new(Vec::new());
     }
     Buffer::new(t.name_lossy(id).into_bytes())
+}
+
+struct SearchSnapshot {
+    hits: Hits,
+    ids: Vec<NodeId>,
+    rev: u32,
+}
+
+impl Session {
+    // Neither mutex is held while scanning, ranking or probing file metadata.
+    // Main-thread cancellation can also invalidate a result about to publish.
+    fn clear_search(&self) -> u32 {
+        let mut slot = self.search.lock().unwrap_or_else(|e| e.into_inner());
+        let id = self.search_seq.load(Relaxed).wrapping_add(1).max(1);
+        self.search_seq.store(id, Relaxed);
+        let previous = slot.take();
+        drop(slot);
+        drop(previous);
+        let order = self.order.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(order);
+        id
+    }
+
+    fn active_search(&self) -> Option<Arc<SearchSnapshot>> {
+        self.search
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|r| r.rev == self.rev.load(Relaxed))
+            .cloned()
+    }
+
+    fn publish_search(&self, result: SearchSnapshot) -> bool {
+        let mut slot = self.search.lock().unwrap_or_else(|e| e.into_inner());
+        if self.search_seq.load(Relaxed) != result.hits.id || self.rev.load(Relaxed) != result.rev {
+            return false;
+        }
+        *slot = Some(Arc::new(result));
+        true
+    }
+}
+
+/// # Safety
+/// `h` is null or a live session handle, not concurrently released.
+/// A non-null `query` must point to `len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_search(
+    h: *const std::ffi::c_void,
+    query: *const u8,
+    len: usize,
+    logical: bool,
+) -> Buffer {
+    let Some(s) = (unsafe { session(h.cast()) }) else {
+        return Buffer::json(json!({"id":0,"count":0,"bytes":0,"rev":0,"error":"closed"}));
+    };
+    let id = s.clear_search();
+    let rev = s.rev.load(Relaxed);
+    let failure =
+        |error: &str| Buffer::json(json!({"id":0,"count":0,"bytes":0,"rev":rev,"error":error}));
+    if query.is_null() && len != 0 {
+        return failure("badQuery");
+    }
+    let Ok(text) = std::str::from_utf8(unsafe { bytes(query, len) }) else {
+        return failure("badQuery");
+    };
+    let q = match Query::parse(text) {
+        Ok(Some(q)) => q,
+        Ok(None) => return Buffer::json(json!({"id":0,"count":0,"bytes":0,"rev":rev})),
+        Err(search::QueryError::BadSize(word)) => {
+            return Buffer::json(json!({
+                "id":0,"count":0,"bytes":0,"rev":rev,"error":"badSize","word":word
+            }));
+        }
+    };
+    if !s.done.load(std::sync::atomic::Ordering::Acquire) {
+        return failure("scanning");
+    }
+    let mut ids = Vec::new();
+    let tree = s.tree.read().unwrap_or_else(|e| e.into_inner());
+    let result = search::search_with_matches(
+        &tree,
+        &q,
+        mode(logical),
+        id,
+        &|| s.search_seq.load(Relaxed) != id,
+        |node| ids.push(node),
+    );
+    drop(tree);
+    let Some(hits) = result else {
+        return failure("staleSearch");
+    };
+    let (count, bytes) = (hits.count, hits.bytes);
+    if !s.publish_search(SearchSnapshot { hits, ids, rev }) {
+        return failure("staleSearch");
+    }
+    Buffer::json(json!({"id":id,"count":count,"bytes":bytes,"rev":rev}))
+}
+
+/// Can run concurrently with a search or page request.
+/// # Safety
+/// `h` is null or a live session handle, not concurrently released.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_search_clear(h: *const std::ffi::c_void) {
+    if let Some(s) = unsafe { session(h.cast()) } {
+        s.clear_search();
+    }
+}
+
+/// # Safety
+/// `h` is null or a live session handle, not concurrently released.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_age_bands(
+    h: *const std::ffi::c_void,
+    view: u32,
+    logical: bool,
+) -> Buffer {
+    let Some(s) = (unsafe { session(h.cast()) }) else {
+        return Buffer::json(json!([]));
+    };
+    let t = s.tree.read().unwrap_or_else(|e| e.into_inner());
+    let dir = NodeId(view);
+    if dir.index() >= t.len() || !t.node(dir).is_dir() || t.is_deleted(dir) {
+        return Buffer::json(json!([]));
+    }
+    let totals = s
+        .totals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&t, dir);
+    let bins = totals.age_bytes(mode(logical));
+    let mut bands = [0u64; 6];
+    bands[0] = bins[0];
+    // Sum the age.ts legend bins according to the default AGE_EDGES.
+    for (i, &size) in bins.iter().enumerate().skip(1) {
+        let from = if i == 1 { 0 } else { age::EDGE_CHOICES[i - 2] };
+        let band = 1 + [7, 30, 365, 1095].partition_point(|&edge| edge <= from);
+        bands[band] += size;
+    }
+    Buffer::json(json!(bands))
 }
 
 /// Filter a selection against the entire tree, including items outside the loaded pages.
@@ -561,6 +714,268 @@ pub unsafe extern "C" fn ts_list_page(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageKey {
+    view: NodeId,
+    search: u32,
+    rev: u32,
+    sort: u32,
+    ascending: bool,
+}
+
+struct PageOrder {
+    key: PageKey,
+    ids: Vec<NodeId>,
+    // Size sorting ranks a growing prefix. Name and time sorts compute their
+    // expensive keys only once, never inside a comparator or per new page.
+    sorted: usize,
+    modified: Vec<Option<i64>>,
+}
+
+fn directed(order: std::cmp::Ordering, ascending: bool) -> std::cmp::Ordering {
+    if ascending { order } else { order.reverse() }
+}
+
+fn item_modified(tree: &Tree, id: NodeId, can_stat: bool) -> Option<i64> {
+    if !can_stat {
+        return None;
+    }
+    let identity = tree.native_identity(id)?;
+    modified_ms(&tree.path(id), Some(identity))
+}
+
+impl PageOrder {
+    fn build(
+        key: PageKey,
+        tree: &Tree,
+        mut ids: Vec<NodeId>,
+        can_stat: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
+        let mut modified = Vec::new();
+        match key.sort {
+            2 => {
+                // One scratch byte pool, not an allocation for each folded name.
+                let mut pool = Vec::new();
+                let mut names = Vec::with_capacity(ids.len());
+                for &id in &ids {
+                    if names.len() % 4096 == 0 && cancelled() {
+                        return None;
+                    }
+                    let start = pool.len();
+                    wtf8::push_folded(&mut pool, &tree.name(id));
+                    names.push((id, start..pool.len()));
+                }
+                names.sort_unstable_by(|a, b| {
+                    directed(pool[a.1.clone()].cmp(&pool[b.1.clone()]), key.ascending)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                for (dst, (id, _)) in ids.iter_mut().zip(names) {
+                    *dst = id;
+                }
+            }
+            3 => {
+                let mut dates = Vec::with_capacity(ids.len());
+                for &id in &ids {
+                    if cancelled() {
+                        return None;
+                    }
+                    dates.push((id, item_modified(tree, id, can_stat)));
+                }
+                dates.sort_unstable_by(|a, b| {
+                    let order = match (a.1, b.1) {
+                        (Some(x), Some(y)) => directed(x.cmp(&y), key.ascending),
+                        _ => b.1.is_some().cmp(&a.1.is_some()),
+                    };
+                    order.then_with(|| a.0.cmp(&b.0))
+                });
+                modified.reserve(dates.len());
+                for (dst, (id, time)) in ids.iter_mut().zip(dates) {
+                    *dst = id;
+                    modified.push(time);
+                }
+            }
+            _ => {}
+        }
+        let sorted = if key.sort < 2 { 0 } else { ids.len() };
+        Some(Self {
+            key,
+            ids,
+            sorted,
+            modified,
+        })
+    }
+
+    fn rank_through(&mut self, tree: &Tree, end: usize) {
+        if end <= self.sorted {
+            return;
+        }
+        let size = mode(self.key.sort == 1);
+        let ascending = self.key.ascending;
+        let cmp = |a: &NodeId, b: &NodeId| {
+            directed(
+                size.of(&tree.node(*a)).cmp(&size.of(&tree.node(*b))),
+                ascending,
+            )
+            .then_with(|| a.cmp(b))
+        };
+        let target = end.max(self.sorted.saturating_mul(2)).min(self.ids.len());
+        let remainder = &mut self.ids[self.sorted..];
+        let count = target - self.sorted;
+        if count < remainder.len() {
+            remainder.select_nth_unstable_by(count, cmp);
+        }
+        remainder[..count].sort_unstable_by(cmp);
+        self.sorted = target;
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ItemRow {
+    #[serde(flatten)]
+    item: ListEntry,
+    parent: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    flags: u16,
+    age: u8,
+    modified: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemPage {
+    entries: Vec<ItemRow>,
+    total: usize,
+    has_more: bool,
+    rev: u32,
+    search: u32,
+}
+
+/// One cached order per session. A positive search ID selects the global
+/// search snapshot independently of the currently displayed map folder.
+/// # Safety
+/// `h` is null or a live session handle, not concurrently released.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_items_page(
+    h: *const std::ffi::c_void,
+    view: u32,
+    search: u32,
+    offset: u32,
+    limit: u32,
+    sort: u32,
+    ascending: bool,
+) -> Buffer {
+    let session = unsafe { session(h.cast()) };
+    let rev = session.map_or(0, |s| s.rev.load(Relaxed));
+    let failure = |error: &str| {
+        Buffer::json(json!({
+            "entries":[], "total":0, "hasMore":false, "rev":rev, "search":search, "error":error,
+        }))
+    };
+    let Some(s) = session else {
+        return failure("closed");
+    };
+    if sort > 3 {
+        return failure("badSort");
+    }
+    let view = if search == 0 {
+        NodeId(view)
+    } else {
+        NodeId::ROOT
+    };
+    let key = PageKey {
+        view,
+        search,
+        rev,
+        sort,
+        ascending,
+    };
+    let active = if search == 0 {
+        None
+    } else {
+        let Some(current) = s.active_search().filter(|r| r.hits.id == search) else {
+            return failure("staleSearch");
+        };
+        Some(current)
+    };
+    let cancelled = || search != 0 && s.search_seq.load(Relaxed) != search;
+    let policy = (sort == 3 || search != 0)
+        .then(scan::darwin::NoMaterialize::new)
+        .and_then(Result::ok);
+    let tree = s.tree.read().unwrap_or_else(|e| e.into_inner());
+    if view.index() >= tree.len() || !tree.node(view).is_dir() || tree.is_deleted(view) {
+        return failure("invalidView");
+    }
+    let cached = s.order.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut order = match cached.filter(|o| o.key == key) {
+        Some(order) => order,
+        None => {
+            let ids = match active {
+                Some(snapshot) => snapshot.ids.clone(),
+                None => tree.children(view).collect(),
+            };
+            let Some(order) = PageOrder::build(key, &tree, ids, policy.is_some(), cancelled) else {
+                return failure("staleSearch");
+            };
+            order
+        }
+    };
+    let total = order.ids.len();
+    let start = (offset as usize).min(total);
+    let end = start.saturating_add(limit as usize).min(total);
+    let mut entries = Vec::with_capacity(end - start);
+    if start < end {
+        order.rank_through(&tree, end);
+        for index in start..end {
+            if cancelled() {
+                return failure("staleSearch");
+            }
+            let id = order.ids[index];
+            let n = tree.node(id);
+            let modified = if sort == 3 {
+                order.modified[index]
+            } else {
+                item_modified(&tree, id, policy.is_some())
+            };
+            entries.push(ItemRow {
+                item: ListEntry {
+                    id: id.0,
+                    name: tree.name_lossy(id),
+                    disk: n.size(),
+                    logical: n.logical(),
+                    dir: n.is_dir(),
+                },
+                parent: n.parent.0,
+                path: (search != 0).then(|| tree.path_lossy(id)),
+                flags: n.flags.0 & !NodeFlags::NAME_CAT.0,
+                age: tree.age(id),
+                modified,
+            });
+        }
+    }
+    drop(tree);
+    if s.done.load(std::sync::atomic::Ordering::Acquire) && s.rev.load(Relaxed) == rev {
+        let mut slot = s.order.lock().unwrap_or_else(|e| e.into_inner());
+        if cancelled() {
+            return failure("staleSearch");
+        }
+        *slot = Some(order);
+    }
+    let data = serde_json::to_vec(&ItemPage {
+        entries,
+        total,
+        has_more: end < total,
+        rev,
+        search,
+    })
+    .unwrap_or_default();
+    if cancelled() {
+        return failure("staleSearch");
+    }
+    Buffer::new(data)
+}
+
 /// # Safety
 /// `h` is a live session and `path` points to `len` readable filesystem bytes during this call.
 #[unsafe(no_mangle)]
@@ -578,8 +993,18 @@ pub unsafe extern "C" fn ts_refresh(
     let path = Path::new(OsStr::from_bytes(unsafe { bytes(path, len) }));
     match scan::darwin::refresh(&s.tree, path) {
         Ok(changed) => {
+            // The compact tree may keep the same age byte after an mtime
+            // change. A page displaying exact dates still needs a fresh read.
+            let dates = s
+                .order
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|o| o.key.sort == 3 || o.key.search != 0);
+            let changed = changed || dates;
             if changed {
                 s.rev.fetch_add(1, Relaxed);
+                s.clear_search();
             }
             Buffer::json(json!({"changed":changed,"rev":s.rev.load(Relaxed)}))
         }
@@ -889,6 +1314,321 @@ mod tests {
         };
         assert!(unpack_layout(missing).is_none());
         assert!(map(&handle, root, false, false, Some(&[]), Some(&FIT)).is_none());
+    }
+
+    fn read_json(buf: Buffer) -> Value {
+        let decoded =
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(buf.ptr, buf.len) });
+        unsafe { ts_free(buf) };
+        decoded.unwrap()
+    }
+
+    fn ready(tree: Tree) -> Handle {
+        let handle = Handle(Arc::new(Session::new(tree)));
+        handle.0.done.store(true, Relaxed);
+        handle
+    }
+
+    impl Handle {
+        fn raw(&self) -> *const std::ffi::c_void {
+            std::ptr::from_ref(self).cast()
+        }
+
+        fn query(&self, text: &str, logical: bool) -> Value {
+            read_json(unsafe { ts_search(self.raw(), text.as_ptr(), text.len(), logical) })
+        }
+
+        fn page(&self, search: u32, offset: u32, limit: u32, sort: u32, ascending: bool) -> Value {
+            read_json(unsafe {
+                ts_items_page(self.raw(), 0, search, offset, limit, sort, ascending)
+            })
+        }
+    }
+
+    fn row_ids(page: &Value) -> Vec<u32> {
+        page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_u64().unwrap() as u32)
+            .collect()
+    }
+
+    #[test]
+    fn search_pages_count_own_matches_not_every_fully_highlighted_node() {
+        let mut t = Tree::new(b"root");
+        let selected = t.add_child(NodeId::ROOT, b"Package", 0, 0, NodeFlags::DIR);
+        t.add_child(selected, b"package.txt", 6, 60, NodeFlags::NONE);
+        let other = t.add_child(NodeId::ROOT, b"other", 0, 0, NodeFlags::DIR);
+        let own = t.add_child(other, b"PACKAGE.txt", 5, 50, NodeFlags::NONE);
+        let empty = t.add_child(other, b"package.empty", 0, 0, NodeFlags::NONE);
+        let deleted = t.add_child(other, b"package.old", 10, 100, NodeFlags::NONE);
+        t.mark_deleted(deleted);
+        t.add_child(NodeId::ROOT, b"unrelated", 20, 200, NodeFlags::NONE);
+        let h = ready(t);
+        let result = h.query("package", false);
+        let id = result["id"].as_u64().unwrap() as u32;
+        assert_ne!(id, 0);
+        assert_eq!(result["count"], 3);
+        assert_eq!(result["bytes"], 11);
+        let page = h.page(id, 0, 100, 0, false);
+        assert_eq!(row_ids(&page), [selected.0, own.0, empty.0]);
+        assert_eq!(page["entries"][1]["parent"], other.0);
+        assert!(
+            page["entries"][1]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("PACKAGE.txt")
+        );
+        let picture = map(&h, NodeId::ROOT, false, true, None, None).unwrap();
+        assert_eq!(picture.search, id);
+        assert!(
+            picture
+                .records
+                .iter()
+                .any(|r| r.id == other.0 && r.hit == 255)
+        );
+        assert!(picture.records.iter().any(|r| r.hit == 0));
+        assert_eq!(
+            map(&h, NodeId::ROOT, true, true, None, None)
+                .unwrap()
+                .search,
+            0
+        );
+        let none = h.query(".absent", false);
+        let next = none["id"].as_u64().unwrap() as u32;
+        assert_ne!(id, next);
+        assert_ne!(next, 0);
+        assert_eq!(none["count"], 0);
+        assert_eq!(h.page(next, 0, 100, 0, false)["total"], 0);
+        assert_eq!(h.page(id, 0, 100, 0, false)["error"], "staleSearch");
+        assert_eq!(h.query("  ", false)["id"], 0);
+        assert_eq!(
+            map(&h, NodeId::ROOT, false, false, None, None)
+                .unwrap()
+                .search,
+            0
+        );
+    }
+
+    #[test]
+    fn query_uses_core_units_and_default_age_bands() {
+        let mut t = Tree::new(b"root");
+        let dir = t.add_child(NodeId::ROOT, b"archive", 0, 0, NodeFlags::DIR);
+        for (i, days) in [0u64, 2, 15, 90, 600, 1800].into_iter().enumerate() {
+            let id = t.add_child(
+                dir,
+                b"sample.ZIP",
+                1 << i,
+                (100 + i as u64 * 100) << 20,
+                NodeFlags::NONE,
+            );
+            if days != 0 {
+                assert!(t.set_modified(id, age::now_filetime() - days * 864_000_000_000));
+            }
+        }
+        let h = ready(t);
+        assert_eq!(
+            read_json(unsafe { ts_age_bands(h.raw(), dir.0, false) }),
+            json!([1, 2, 4, 8, 16, 32])
+        );
+        assert_eq!(
+            read_json(unsafe { ts_age_bands(h.raw(), 0, true) }),
+            json!([
+                100 << 20,
+                200 << 20,
+                300 << 20,
+                400 << 20,
+                500 << 20,
+                600 << 20
+            ])
+        );
+        assert_eq!(h.query(".zip >500MB", false)["count"], 0);
+        assert_eq!(h.query("*.zip >500MB", true)["count"], 1);
+        assert_eq!(h.query(">6mo", true)["count"], 2);
+        assert_eq!(h.query(".zip >6个月", true)["count"], 2);
+        let bad = h.query(">5wrong", true);
+        assert_eq!(bad["error"], "badSize");
+        assert_eq!(bad["word"], ">5wrong");
+        assert_eq!(
+            map(&h, NodeId::ROOT, true, true, None, None)
+                .unwrap()
+                .search,
+            0
+        );
+    }
+
+    #[test]
+    fn sorted_pages_keep_one_order_across_ties_and_incremental_ranking() {
+        let mut t = Tree::new(b"root");
+        let mut all = Vec::new();
+        for i in 0..10_003u64 {
+            let name = format!("{}-{}.zip", if i % 2 == 0 { "Ab" } else { "aB" }, i % 31);
+            let id = t.add_child(
+                NodeId::ROOT,
+                name.as_bytes(),
+                i % 7,
+                i % 17,
+                NodeFlags::NONE,
+            );
+            all.push((id.0, i % 7, i % 17, name.to_uppercase()));
+        }
+        let h = ready(t);
+        for search in [0, h.query(".zip", false)["id"].as_u64().unwrap() as u32] {
+            for sort in 0..=3 {
+                for ascending in [false, true] {
+                    all.sort_unstable_by(|a, b| {
+                        let cmp = match sort {
+                            0 => a.1.cmp(&b.1),
+                            1 => a.2.cmp(&b.2),
+                            2 => a.3.cmp(&b.3),
+                            _ => std::cmp::Ordering::Equal, // No native timestamps on an in-memory tree.
+                        };
+                        (if ascending { cmp } else { cmp.reverse() }).then_with(|| a.0.cmp(&b.0))
+                    });
+                    let mut allocation = None;
+                    for offset in [0, 100, 200, 5000, 10000, 9999, 0, 10003] {
+                        let page = h.page(search, offset, 100, sort, ascending);
+                        let expected: Vec<_> = all
+                            .iter()
+                            .skip(offset as usize)
+                            .take(100)
+                            .map(|v| v.0)
+                            .collect();
+                        assert_eq!(page["total"], all.len());
+                        assert_eq!(page["hasMore"], offset + 100 < all.len() as u32);
+                        assert_eq!(row_ids(&page), expected);
+                        let cached = h.0.order.lock().unwrap();
+                        let order = cached.as_ref().unwrap();
+                        let ptr = order.ids.as_ptr();
+                        assert_eq!(*allocation.get_or_insert(ptr), ptr);
+                        if sort < 2 && offset == 200 {
+                            assert_eq!(order.sorted, 400);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(h.page(0, 0, 5, 99, false)["error"], "badSort");
+    }
+
+    #[test]
+    fn modified_sort_uses_identity_checked_milliseconds_and_refreshes_within_an_age_bin() {
+        use std::{
+            fs,
+            time::{Duration, SystemTime, UNIX_EPOCH},
+        };
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("tessera-time-{}-{nonce}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let _fixture = Fixture(path.clone());
+        let path = path.canonicalize().unwrap();
+        let a = path.join("a.txt");
+        let b = path.join("b.txt");
+        let base = 1_700_000_000_000u64;
+        let write = |file: &Path, ms| {
+            fs::write(file, b"data").unwrap();
+            let time = UNIX_EPOCH + Duration::from_millis(base + ms);
+            fs::File::open(file).unwrap().set_modified(time).unwrap();
+        };
+        write(&a, 111);
+        write(&b, 222);
+        let h = Handle(Arc::new(Session::new(Tree::for_path(&path))));
+        scan::scan(
+            &path,
+            &ScanOptions {
+                threads: 1,
+                ..Default::default()
+            },
+            &h.0.tree,
+            &h.0.progress,
+        )
+        .unwrap();
+        h.0.done.store(true, Relaxed);
+        let refresh = || {
+            let raw = path.as_os_str().as_bytes();
+            read_json(unsafe { ts_refresh(h.raw(), raw.as_ptr(), raw.len()) })
+        };
+        let page = h.page(0, 0, 2, 3, true);
+        assert_eq!(page["entries"][0]["modified"], base + 111);
+        assert_eq!(page["entries"][1]["modified"], base + 222);
+        assert_eq!(page["entries"][0]["age"], page["entries"][1]["age"]);
+        let search = h.query(".txt", false)["id"].as_u64().unwrap() as u32;
+        let date = h.page(search, 0, 1, 3, false);
+        assert_eq!(date["entries"][0]["name"], "b.txt");
+        assert_eq!(date["entries"][0]["modified"], base + 222);
+        write(&a, 333);
+        assert_eq!(refresh()["changed"], true);
+        assert_eq!(h.page(search, 0, 1, 3, false)["error"], "staleSearch");
+        assert_eq!(
+            map(&h, NodeId::ROOT, false, true, None, None)
+                .unwrap()
+                .search,
+            0
+        );
+        let newer = h.page(0, 0, 1, 3, false);
+        assert_eq!(newer["entries"][0]["name"], "a.txt");
+        assert_eq!(newer["entries"][0]["modified"], base + 333);
+        // Replace the path without refreshing the tree. The new file's
+        // timestamp must not be attributed to the old ID, in either order.
+        let replacement = path.join("replacement");
+        write(&replacement, 444);
+        fs::rename(replacement, &a).unwrap();
+        let search = h.query(".txt", false)["id"].as_u64().unwrap() as u32;
+        for ascending in [true, false] {
+            let page = h.page(search, 0, 2, 3, ascending);
+            assert_eq!(page["entries"][0]["name"], "b.txt");
+            assert_eq!(page["entries"][1]["name"], "a.txt");
+            assert_eq!(page["entries"][1]["modified"], Value::Null);
+        }
+        fs::remove_file(&b).unwrap();
+        assert_eq!(refresh()["changed"], true);
+        assert_eq!(h.query(".txt", false)["count"], 1);
+    }
+
+    #[test]
+    fn cancellation_does_not_wait_for_a_tree_reader_or_publish_stale_hits() {
+        let mut t = Tree::new(b"root");
+        t.add_child(NodeId::ROOT, b"match", 10, 10, NodeFlags::NONE);
+        let h = ready(t);
+        let barrier = h.0.tree.write().unwrap();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| h.query("match", false));
+            while h.0.search_seq.load(Relaxed) == 0 {
+                std::thread::yield_now()
+            }
+            unsafe { ts_search_clear(h.raw()) };
+            drop(barrier);
+            assert_eq!(reader.join().unwrap()["error"], "staleSearch");
+        });
+        assert!(h.0.active_search().is_none());
+        let stale = h.0.clear_search();
+        let q = Query::parse("match").unwrap().unwrap();
+        let hits = search::search(
+            &h.0.tree.read().unwrap(),
+            &q,
+            SizeMode::Disk,
+            stale,
+            &|| false,
+        )
+        .unwrap();
+        h.0.rev.fetch_add(1, Relaxed);
+        assert!(!h.0.publish_search(SearchSnapshot {
+            hits,
+            ids: vec![NodeId(1)],
+            rev: 0
+        }));
+        assert!(h.0.active_search().is_none());
     }
 
     #[test]

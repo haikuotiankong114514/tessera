@@ -353,6 +353,20 @@ pub fn search(
     id: u32,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Option<Hits> {
+    search_with_matches(tree, q, mode, id, cancel, |_| {})
+}
+
+/// As [`search`], calling `matched` once per item included in [`Hits::count`].
+/// Descendants of a matching folder contribute to its highlight, not extra
+/// rows. If the search is cancelled, discard any partial list of matches.
+pub fn search_with_matches(
+    tree: &Tree,
+    q: &Query,
+    mode: SizeMode,
+    id: u32,
+    cancel: &(dyn Fn() -> bool + Sync),
+    mut matched: impl FnMut(NodeId),
+) -> Option<Hits> {
     let n = tree.len();
     let words = n.div_ceil(64);
     let mut bits = vec![0u64; words];
@@ -449,12 +463,14 @@ pub fn search(
         if node.is_deleted() {
             continue;
         }
+        let own = !inside && bit(cur);
+        if own {
+            count += 1;
+            matched(cur);
+        }
         if node.is_dir() {
-            let own = !inside && bit(cur);
-            count += own as u64;
             stack.push((cur, node.first_child, 0, inside || own));
-        } else if inside || bit(cur) {
-            count += !inside as u64;
+        } else if inside || own {
             share[cur.index()] = 255;
             top.2 = acc.saturating_add(mode.of(&node));
         }
