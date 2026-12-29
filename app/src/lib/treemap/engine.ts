@@ -131,7 +131,7 @@ export function searchDim(r: Rect): number {
 }
 
 export interface EngineHost {
-  sel: { has(id: number): boolean; [Symbol.iterator](): Iterator<number> };
+  sel: { readonly size: number; has(id: number): boolean; [Symbol.iterator](): Iterator<number> };
   hoverId: number | null;
   /** legend filter: tiles with another legend entry (category or age band) are dimmed */
   filter: number | null;
@@ -200,7 +200,9 @@ export interface EngineStats {
 }
 
 /** draw-order comparator: shallow before deep, leaving tiles under staying ones, then layout order */
-const paintOrder = (a: Item, b: Item) => a.r.depth - b.r.depth || +a.rm - +b.rm || a.ord - b.ord;
+// Exits from consecutive layouts may share a slot. Break ties independently
+// of selection insertion order so sparse and dense highlights stack alike.
+const paintOrder = (a: Item, b: Item) => a.r.depth - b.r.depth || +a.rm - +b.rm || a.ord - b.ord || a.id - b.id;
 
 /** dirty regions beyond this count are merged into their bounding box */
 const MAX_DIRTY = 6;
@@ -456,6 +458,10 @@ export class TreemapEngine {
     const hits = host.hits;
     const marked = this.marked;
     marked.length = 0;
+    // A list selection can include far more files than the map can draw.
+    // In that case collect highlights in paint order during the existing pass.
+    const selected = host.sel;
+    const byTile = selected.size >= this.drawList.length;
     const ovTiles = this.ovTiles;
     ovTiles.length = 0;
     for (const it of this.drawList) {
@@ -463,7 +469,11 @@ export class TreemapEngine {
         it.sample(now);
         changed = true;
         if (!it.done) moving = true;
-        else if (it.rm) purge = true;
+        else if (it.rm) {
+          // Do not enqueue expired tiles for either overlay, even if selected.
+          purge = true;
+          continue;
+        }
       }
       const ht = it.id === hover ? 1 : 0;
       if (it.hv !== ht) {
@@ -480,20 +490,20 @@ export class TreemapEngine {
         changed = true;
       }
       it.va = it.a * (1 - it.dm * 0.78);
-      if (it.hv > 0.01) marked.push(it);
+      if (it.hv > 0.01 || (byTile && selected.has(it.id))) marked.push(it);
       if (this.painter.inOverlay(it)) ovTiles.push(it);
     }
     if (purge) {
       for (const it of this.drawList) if (it.rm && it.done) this.items.delete(it.id);
       this.drawList = this.drawList.filter(it => !(it.rm && it.done));
-      for (let i = marked.length - 1; i >= 0; i--) if (marked[i].rm && marked[i].done) marked.splice(i, 1);
-      for (let i = ovTiles.length - 1; i >= 0; i--) if (ovTiles[i].rm && ovTiles[i].done) ovTiles.splice(i, 1);
     }
-    for (const id of host.sel) {
-      const it = this.items.get(id);
-      if (it && it.hv <= 0.01) marked.push(it);
+    if (!byTile) {
+      for (const id of selected) {
+        const it = this.items.get(id);
+        if (it && it.hv <= 0.01) marked.push(it);
+      }
+      if (marked.length > 1) marked.sort(paintOrder);
     }
-    if (marked.length > 1) marked.sort(paintOrder);
     if (host.theme !== this.sceneTheme || host.coloring !== this.sceneColoring) {
       this.sceneTheme = host.theme;
       this.sceneColoring = host.coloring;

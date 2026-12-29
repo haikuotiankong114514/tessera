@@ -20,10 +20,10 @@ function rect(id: number, x: number, y: number, w: number, h: number): Rect {
 
 const layout = (rects: Rect[]): Layout => ({ view: 0, rev: 1, bytesPerPx: 1, search: 0, rects });
 
-function engine(scanning = false) {
+function engine(scanning = false, sel: EngineHost['sel'] = new Set<number>()) {
   const canvas = { getContext: () => ({ setTransform() {}, clearRect() {}, drawImage() {} }) } as unknown as HTMLCanvasElement;
   const theme = makeTheme('light', null);
-  const host: EngineHost = { sel: new Set<number>(), hoverId: null, filter: null, coloring: makeColoring('type', theme, []), hits: false, scanning, reduced: false, theme };
+  const host: EngineHost = { sel, hoverId: null, filter: null, coloring: makeColoring('type', theme, []), hits: false, scanning, reduced: false, theme };
   const painter = { scene() {}, overlay() {}, inOverlay: () => false, light: 0, reset() {} } as Painter;
   return new TreemapEngine(canvas, host, painter, fluentMotion, 6);
 }
@@ -50,6 +50,56 @@ describe('scan scheduling', () => {
       expect(observed).toHaveBeenCalledTimes(2);
       expect(callbacks).toHaveLength(0);
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('selection overlays', () => {
+  it.each([false, true])('stacks overlapping exits like the scene (large selection: %s)', large => {
+    const callbacks: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => callbacks.push(cb));
+    try {
+      const e = engine(false, new Set(large ? [2, 1, 99] : [2, 1]));
+      const tiles = [1, 2, 3].map(id => rect(id, 0, 0, 50, 50));
+      e.apply(layout(tiles), 'instant');
+      e.apply(layout(tiles.slice(1)), 'live');
+      e.apply(layout(tiles.slice(2)), 'live');
+      let marked: number[] = [];
+      e.painter.overlay = (_, _list, items) => { marked = items.map(it => it.id); };
+      callbacks.shift()!(0);
+      expect(marked).toEqual([1, 2]);
+      expect(marked).toEqual(e.drawList.filter(it => it.rm).map(it => it.id));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([false, true])('highlights in paint order and drops expired tiles (large selection: %s)', large => {
+    const selection = new Set(large ? [1, 3, 99, 98, 97] : [1, 3]);
+    const iterator = vi.spyOn(selection, Symbol.iterator);
+    const callbacks: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => callbacks.push(cb));
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => ({ setTransform() {} }) }) });
+    try {
+      const e = engine(false, selection);
+      const paints: number[][] = [];
+      e.painter.overlay = (_, _list, marked) => { paints.push(marked.map(it => it.id)); };
+      const tiles = [1, 2, 3, 4].map(id => ({ ...rect(id, id * 50, 0, 50, 50), depth: id === 1 ? 2 : 1 }));
+      e.apply(layout(tiles), 'instant');
+      e.items.get(3)!.hv = 1; // hovered and selected
+      e.items.get(2)!.hv = 1; // hovered only
+      const now = performance.now();
+      callbacks.shift()!(now);
+      expect(paints[0]).toEqual([2, 3, 1]);
+      e.apply(layout(tiles.slice(1)), 'live');
+      callbacks.shift()!(performance.now() + 1000);
+      expect(paints[1]).toEqual([2, 3]);
+      expect(e.items.has(1)).toBe(false);
+      expect(selection.has(1)).toBe(true);
+      expect(iterator).toHaveBeenCalledTimes(large ? 0 : 2);
+    } finally {
+      iterator.mockRestore();
       vi.unstubAllGlobals();
     }
   });

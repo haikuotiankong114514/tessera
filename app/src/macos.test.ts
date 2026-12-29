@@ -480,6 +480,87 @@ describe('macOS engine frame diagnostics', () => {
 });
 
 describe('macOS map interaction', () => {
+  it('reuses a large ordered native selection on revision-only updates without scheduling a repaint', async () => {
+    const { update, reply, draw, frames, api } = web;
+    const ids = Array.from({ length: 30_000 }, (_, i) => i + 1);
+    update({ selection: ids, traceLayouts: true });
+    await reply(0, layout([]));
+    draw(10);
+    const copy = ids.slice();
+    // Constructing another Set from the array would consume its iterator.
+    const iterate = vi.spyOn(copy, Symbol.iterator);
+    update({ rev: 2, selection: copy });
+    expect(iterate).not.toHaveBeenCalled();
+    await reply(1, null, 204);
+    expect(frames.size).toBe(0);
+    expect(api.measure().frameTrace.map(sample => sample.phase)).toEqual(['layout']);
+  });
+
+  it('honors a native order change for Enter even when the selected IDs are identical', async () => {
+    const { update, reply, posts, input } = web;
+    update({ selection: [1, 3] });
+    await reply(0, layout([tile(1, 0), folder]));
+    input('keydown', 0, { key: 'Enter' });
+    expect(posts).toHaveLength(1);
+    update({ selection: [3, 1] });
+    input('keydown', 0, { key: 'Enter' });
+    expect(posts.at(-1)).toMatchObject({ action: 'navigate', id: 31 });
+  });
+
+  it('anchors Shift-click at the latest arrow-key selection after the native acknowledgement', async () => {
+    const { update, reply, posts, input } = web;
+    update();
+    await reply(0, layout([tile(1, 0), tile(2, 100), folder]));
+    input('pointerdown', 50);
+    input('keydown', 0, { key: 'ArrowRight' });
+    expect(posts.at(-1)).toMatchObject({ action: 'select', ids: [2] });
+    update({ selection: [2] });
+    input('pointerdown', 250, { shiftKey: true });
+    expect(posts.at(-1)).toMatchObject({ action: 'select', ids: [2, 3] });
+  });
+
+  it('corrects an optimistic click when native repeats the original selection with a 204', async () => {
+    const { update, input, reply, draw, frames, posts, api } = web;
+    const items = [tile(1, 0), folder].map(r => ({ ...r, y: 32, h: 15 }));
+    update({ selection: [3], traceLayouts: true });
+    await reply(0, layout(items));
+    draw(10);
+    input('pointerdown', 50);
+    expect(posts.at(-1)).toMatchObject({ action: 'select', ids: [1] });
+    draw(20);
+    update({ selection: [3], rev: 2 });
+    await reply(1, null, 204);
+    expect(frames.size).toBe(1);
+    draw(30);
+    expect(api.measure().frameTrace.at(-1)).toEqual({ phase: 'selection', waitMs: 30 });
+    input('keydown', 0, { key: 'Enter' });
+    expect(posts.at(-1)).toMatchObject({ action: 'navigate', id: 31 });
+  });
+
+  it('accepts an optimistic selection in order without allocating the same Set again', async () => {
+    const { update, input, reply } = web;
+    update({ selection: [1] });
+    await reply(0, layout([tile(1, 0), folder]));
+    input('pointerdown', 250, { metaKey: true });
+    const acknowledgement = [1, 3];
+    const iterate = vi.spyOn(acknowledgement, Symbol.iterator);
+    update({ selection: acknowledgement, rev: 2 });
+    expect(iterate).not.toHaveBeenCalled();
+    await reply(1, null, 204);
+  });
+
+  it.each([204, 500])('repaints a changed filter even when a simultaneous layout returns %i', async status => {
+    const { update, reply, frames, draw, api } = web;
+    update({ traceLayouts: true });
+    await reply(0, layout([]));
+    draw(10);
+    update({ rev: 2, filter: 3 });
+    await reply(1, null, status);
+    expect(frames.size).toBe(1);
+    draw(20);
+    expect(api.measure().frameTrace.at(-1)).toEqual({ phase: 'filter', waitMs: 20 });
+  });
+
   it('excludes a departing folder from Enter and Shift selection while animating a live removal', async () => {
     const { input, reply, posts, update } = web;
     update({ reduced: false });

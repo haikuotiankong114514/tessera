@@ -18,8 +18,8 @@ const message = document.querySelector<HTMLDivElement>('#message')!;
 const tip = document.querySelector<HTMLDivElement>('#tip')!;
 let state: State | null = null;
 const initialTheme = makeTheme('light', null);
-const host: EngineHost = {
-  sel: new Set(), hoverId: null, filter: null, coloring: makeColoring('type', initialTheme, []),
+const host: EngineHost & { sel: Set<number> } = {
+  sel: new Set<number>(), hoverId: null, filter: null, coloring: makeColoring('type', initialTheme, []),
   hits: false, scanning: false, reduced: false, theme: initialTheme,
 };
 // The native bridge requests Rust's default layout, which uses the classic folder insets.
@@ -206,6 +206,22 @@ observer.observe(document.documentElement);
 function watchScale() {
   matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => { if (!disposed) { resize(); watchScale(); } }, { once: true });
 }
+// Enter and the arrow keys use insertion order. Compare the native arrays
+// directly on status updates. After a local edit, compare the optimistic Set
+// instead, so a rejected click is corrected even if native IDs never changed.
+let optimisticSelection = false;
+function sameSelection(previous: number[], next: number[]) {
+  if (optimisticSelection) {
+    if (host.sel.size !== next.length) return false;
+    let i = 0;
+    for (const id of host.sel) if (id !== next[i++]) return false;
+    return true;
+  }
+  if (previous === next) return true;
+  if (previous.length !== next.length) return false;
+  for (let i = 0; i < next.length; i++) if (previous[i] !== next[i]) return false;
+  return true;
+}
 function select(ids: Set<number>, anchor?: number) {
   // The native bridge limits map-originated changes. Never send a prefix of
   // an existing large selection as if it were the whole selection.
@@ -216,6 +232,7 @@ function select(ids: Set<number>, anchor?: number) {
     return;
   }
   host.sel = ids;
+  optimisticSelection = true;
   if (!ids.size) lastSelected = null;
   else if (anchor !== undefined) lastSelected = anchor;
   markFrame('selection');
@@ -350,7 +367,7 @@ canvas.addEventListener('keydown', event => {
     let last: number | undefined;
     for (const id of host.sel) last = id;
     const next = engine.neighbor(last, event.key as 'ArrowLeft', r => isNodeId(r.id));
-    if (next) select(new Set([next.id]));
+    if (next) select(new Set([next.id]), next.id);
     event.preventDefault();
   } else if (event.key === 'Escape') select(new Set());
 });
@@ -375,20 +392,22 @@ win.tessera={
       trigger = continuing = null;
     }
     observeFrames();
-    if (engine.onFrame && old && old.generation === next.generation) {
-      if (old.filter !== next.filter) markFrame('filter');
-      else if (old.selection.length !== next.selection.length || next.selection.some(id => !host.sel.has(id))) {
-        markFrame('selection');
-      }
+    const changed = !old || old.generation !== next.generation ||
+      old.view !== next.view || old.logical !== next.logical;
+    const selectionChanged = !old || !sameSelection(old.selection, next.selection);
+    const filterChanged = old?.filter !== next.filter;
+    const overlayChanged = !changed && (selectionChanged || filterChanged);
+    if (overlayChanged) markFrame(filterChanged ? 'filter' : 'selection');
+    if (selectionChanged) {
+      host.sel = new Set(next.selection);
+      if (lastSelected !== null && !host.sel.has(lastSelected)) lastSelected = null;
     }
+    optimisticSelection = false;
     if (!next.active || !next.ready) clearHover();
     host.scanning = next.scanning && next.active;
-    host.sel = new Set(next.selection);
     host.filter = next.filter ?? null;
     if (next.showStats && !old?.showStats) post('render-status', { stats: { ...engine.stats } });
     if (old?.lang !== next.lang) setLang(next.lang);
-    const changed = !old || old.generation !== next.generation ||
-      old.view !== next.view || old.logical !== next.logical;
     if (changed) {
       layoutSerial++;
       clearHover();
@@ -399,10 +418,12 @@ win.tessera={
     }
     if (changed || old?.scanning !== next.scanning || old?.lang !== next.lang) updateMessage();
     if (!old || old.scheme !== next.scheme || old.accent !== next.accent || old.reduced !== next.reduced) appearance();
-    if (changed || old.rev !== next.rev || old.scanning !== next.scanning ||
-        (!old.ready && next.ready) || (!old.active && next.active)) {
-      request(changed ? 'instant' : 'live');
-    } else engine.kick();
+    const needsLayout = changed || old.rev !== next.rev || old.scanning !== next.scanning ||
+      (!old.ready && next.ready) || (!old.active && next.active);
+    if (needsLayout) request(changed ? 'instant' : 'live');
+    // An unchanged or failed layout never calls engine.apply(). Paint the
+    // new selection/filter independently, without redrawing on rev alone.
+    if (!needsLayout || overlayChanged) engine.kick();
   },
   measure() {
     return {
