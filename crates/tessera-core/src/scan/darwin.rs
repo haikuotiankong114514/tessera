@@ -2,7 +2,7 @@
 //! buffers, bounded directory handles, and one tree lock per batch. Never opens
 //! file contents. NoMaterialize also covers intermediate dataless directories.
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -64,6 +64,95 @@ struct Job {
     path: PathBuf,
 }
 
+fn open_directory(path: &CStr) -> io::Result<OwnedFd> {
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn read_batch(fd: i32, buffer: &mut [u64]) -> i32 {
+    let mut attrs = libc::attrlist {
+        bitmapcount: 5,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_NAME
+            | libc::ATTR_CMN_DEVID
+            | libc::ATTR_CMN_OBJTYPE
+            | libc::ATTR_CMN_MODTIME
+            | libc::ATTR_CMN_FLAGS
+            | libc::ATTR_CMN_FILEID
+            | libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_TOTALSIZE | libc::ATTR_FILE_ALLOCSIZE,
+        forkattr: 0,
+    };
+    unsafe {
+        libc::getattrlistbulk(
+            fd,
+            (&mut attrs as *mut libc::attrlist).cast(),
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(buffer),
+            0,
+        )
+    }
+}
+
+fn next_record<'a>(bytes: &'a [u8], offset: &mut usize) -> io::Result<&'a [u8]> {
+    let start = *offset;
+    let length = read::<u32>(bytes, offset)? as usize;
+    *offset = start
+        .checked_add(length)
+        .filter(|&end| end <= bytes.len() && length >= 24)
+        .ok_or_else(|| io::Error::other("invalid Darwin attribute record"))?;
+    Ok(&bytes[start..*offset])
+}
+
+fn modified_ms(filetime: u64) -> Option<i64> {
+    (filetime != 0).then(|| (filetime / 10_000) as i64 - 11_644_473_600_000)
+}
+
+/// Stream exact modification times (Unix ms) without entering subdirectories.
+/// The caller must match both the name and identity against its snapshot and
+/// individually check missing entries. Returning false stops the enumeration.
+pub fn visit_modified(
+    directory: &Path,
+    mut visit: impl FnMut(&[u8], (i32, u64), i64) -> bool,
+) -> io::Result<()> {
+    let _policy = NoMaterialize::new()?;
+    let fd = open_directory(&cpath(directory)?)?;
+    let mut buffer = vec![0u64; 8192];
+    loop {
+        let n = read_batch(fd.as_raw_fd(), &mut buffer);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len() * 8) };
+        let mut offset = 0;
+        for _ in 0..n {
+            let record = next_record(bytes, &mut offset)?;
+            let Ok(e) = decode(record, fd.as_raw_fd()) else {
+                continue;
+            };
+            if let Some(ms) = modified_ms(e.modified) {
+                if !visit(e.name, (e.device, e.inode), ms) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 impl Context<'_> {
     fn first(&self, id: Identity) -> bool {
         let shard = ((id.1 ^ (id.1 >> 32)) as usize) & (SHARDS - 1);
@@ -81,37 +170,21 @@ impl Context<'_> {
     }
 
     fn process(&self, job: Job, emit: &mut dyn FnMut(Job)) -> io::Result<()> {
+        self.process_batches(job, emit, |_| {})
+    }
+
+    fn process_batches(
+        &self,
+        job: Job,
+        emit: &mut dyn FnMut(Job),
+        mut observe: impl FnMut(&EntryBatch),
+    ) -> io::Result<()> {
         if self.progress.is_cancelled() {
             return Ok(());
         }
-        let path = cpath(&job.path)?;
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
+        let Ok(fd) = open_directory(&cpath(&job.path)?) else {
             self.inaccessible(job.node);
             return Ok(());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mut attrs = libc::attrlist {
-            bitmapcount: 5,
-            reserved: 0,
-            commonattr: libc::ATTR_CMN_NAME
-                | libc::ATTR_CMN_DEVID
-                | libc::ATTR_CMN_OBJTYPE
-                | libc::ATTR_CMN_MODTIME
-                | libc::ATTR_CMN_FLAGS
-                | libc::ATTR_CMN_FILEID
-                | libc::ATTR_CMN_RETURNED_ATTRS,
-            volattr: 0,
-            dirattr: 0,
-            fileattr: libc::ATTR_FILE_LINKCOUNT
-                | libc::ATTR_FILE_TOTALSIZE
-                | libc::ATTR_FILE_ALLOCSIZE,
-            forkattr: 0,
         };
         let mut first = true;
         SCRATCH.with(|scratch| -> io::Result<()> {
@@ -124,15 +197,7 @@ impl Context<'_> {
                 if self.progress.is_cancelled() {
                     return Ok(());
                 }
-                let n = unsafe {
-                    libc::getattrlistbulk(
-                        fd.as_raw_fd(),
-                        (&mut attrs as *mut libc::attrlist).cast(),
-                        buffer.as_mut_ptr().cast(),
-                        buffer.len() * 8,
-                        0,
-                    )
-                };
+                let n = read_batch(fd.as_raw_fd(), buffer);
                 if n < 0 {
                     let err = io::Error::last_os_error();
                     if first
@@ -157,13 +222,7 @@ impl Context<'_> {
                 batch.clear();
                 dirs.clear();
                 for _ in 0..n {
-                    let length = read::<u32>(bytes, &mut offset)? as usize;
-                    let start = offset - 4;
-                    let end = start
-                        .checked_add(length)
-                        .filter(|&v| v <= bytes.len() && length >= 24)
-                        .ok_or_else(|| io::Error::other("invalid Darwin attribute record"))?;
-                    let record = &bytes[start..end];
+                    let record = next_record(bytes, &mut offset)?;
                     match decode(record, fd.as_raw_fd()) {
                         Ok(e) => self.add(e, batch, dirs),
                         Err(e)
@@ -178,8 +237,8 @@ impl Context<'_> {
                         }
                         Err(e) => return Err(e),
                     }
-                    offset = end;
                 }
+                observe(batch);
                 self.flush(&job, batch, dirs, emit);
             }
         })
@@ -609,7 +668,12 @@ fn stat_entry<'a>(fd: i32, name: &'a CStr) -> io::Result<Entry<'a>> {
 
 /// A shallow directory snapshot used by the FSEvents reconciler. It uses the
 /// exact same bulk decoder as the scanner, and never walks unchanged subtrees.
-fn shallow(path: &Path, scan_root: &Path, age_now: u64) -> Result<crate::Tree> {
+fn shallow(
+    path: &Path,
+    scan_root: &Path,
+    age_now: u64,
+    mut times: Option<&mut Vec<u64>>,
+) -> Result<crate::Tree> {
     use std::os::unix::fs::MetadataExt;
     let _policy = NoMaterialize::new()?;
     let meta = std::fs::metadata(path)?;
@@ -629,12 +693,25 @@ fn shallow(path: &Path, scan_root: &Path, age_now: u64) -> Result<crate::Tree> {
         devices,
         identities: std::array::from_fn(|_| Mutex::new(HashSet::new())),
     };
-    ctx.process(
+    ctx.process_batches(
         Job {
             node: NodeId::ROOT,
             path: path.to_path_buf(),
         },
         &mut |_| {},
+        |batch| {
+            // A shallow scan is serial. Its snapshot IDs start at one and
+            // follow insertion order, regardless of the sibling list order.
+            if let Some(out) = times.as_mut() {
+                out.extend(
+                    batch
+                        .entries()
+                        .iter()
+                        .take(DATE_LIMIT.saturating_sub(out.len()))
+                        .map(|e| e.modified),
+                );
+            }
+        },
     )?;
     drop(ctx);
     let t = std::sync::Arc::try_unwrap(tree)
@@ -656,7 +733,30 @@ fn shallow(path: &Path, scan_root: &Path, age_now: u64) -> Result<crate::Tree> {
 /// directories are enumerated iteratively; metadata I/O never holds the tree lock.
 /// Returns false when the snapshot is unchanged (no layout/event needed).
 pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
-    use std::collections::HashMap;
+    refresh_with_dates(tree, directory, None).map(|(changed, _)| changed)
+}
+
+/// Bound temporary date indexes even when many files appear between updates.
+pub const DATE_LIMIT: usize = 262_144;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DateScope {
+    Directory(NodeId),
+    // Search results may include aliases from any folder. Capture only the
+    // hard links the reconciler probes anyway, not every entry in the folder.
+    Search,
+}
+
+/// Also return available Unix millisecond timestamps for the requested
+/// directory's children and affected hard links, keyed by reconciled live
+/// IDs. Missing entries require individual verification. A full map may omit
+/// cross-directory aliases. Ignore the map when the tree changed.
+pub fn refresh_with_dates(
+    tree: &SharedTree,
+    directory: &Path,
+    dates_for: Option<DateScope>,
+) -> Result<(bool, HashMap<NodeId, i64>)> {
+    let mut dates = HashMap::new();
     let _policy = NoMaterialize::new()?;
     let (root, age_now) = {
         let tree = tree.read().unwrap_or_else(|e| e.into_inner());
@@ -692,7 +792,7 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
         }
         drop(t);
         if !directory.pop() {
-            return Ok(false);
+            return Ok((false, dates));
         }
     };
     let canonical_root = std::fs::canonicalize(&root)?;
@@ -701,7 +801,10 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
     let mut link_groups = HashSet::new();
     while let Some((parent, path)) = pending.pop() {
         let actual = canonical_root.join(path.strip_prefix(&root).unwrap_or(Path::new("")));
-        let snapshot = match shallow(&actual, &root, age_now) {
+        let mut times = Vec::new();
+        let capture =
+            (!changed && dates_for == Some(DateScope::Directory(parent))).then_some(&mut times);
+        let snapshot = match shallow(&actual, &root, age_now, capture) {
             Ok(snapshot) => snapshot,
             Err(Error::Io(error))
                 if parent != NodeId::ROOT
@@ -784,6 +887,11 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
                 changed = true;
                 id
             };
+            if !changed && !times.is_empty() {
+                if let Some(ms) = times.get(source.index() - 1).and_then(|&t| modified_ms(t)) {
+                    dates.insert(id, ms);
+                }
+            }
             seen.insert(id);
             if shared_identity {
                 let group = t.hardlinks.entry(identity).or_default();
@@ -851,6 +959,20 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
                     (0, 0)
                 };
                 let was = t.node(id);
+                // A write through one name changes every hard link, including
+                // aliases outside the directory that delivered the event.
+                let modified = modification_filetime(meta.mtime(), meta.mtime_nsec());
+                changed |= t.set_modified(id, modified);
+                let tracked = match dates_for {
+                    Some(DateScope::Directory(view)) => view == was.parent,
+                    Some(DateScope::Search) => true,
+                    None => false,
+                };
+                if tracked && !changed && dates.len() < DATE_LIMIT {
+                    if let Some(ms) = modified_ms(modified) {
+                        dates.insert(id, ms);
+                    }
+                }
                 if was.size() != disk || was.logical() != logical {
                     t.set_file_size(id, disk, logical);
                     changed = true;
@@ -869,7 +991,7 @@ pub fn refresh(tree: &SharedTree, directory: &Path) -> Result<bool> {
             }
         }
     }
-    Ok(changed)
+    Ok((changed, dates))
 }
 
 /// Platform protection rules, shared by presentation and execution.

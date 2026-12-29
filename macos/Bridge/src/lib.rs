@@ -16,7 +16,10 @@ use std::{
 use tessera_core::{
     NodeFlags, NodeId, SharedTree, Tree, age,
     layout::{self, LayoutEngine, LayoutRequest, RootExtras, SizeFit, SizeMode},
-    scan::{self, ScanOptions, ScanProgress},
+    scan::{
+        self, ScanOptions, ScanProgress,
+        darwin::{DATE_LIMIT, DateScope},
+    },
     search::{self, Hits, Query},
     totals::TotalsCache,
     wtf8,
@@ -620,13 +623,38 @@ fn ranked_children(
     limit: usize,
     mode: SizeMode,
 ) -> (Vec<NodeId>, usize) {
-    if dir.index() >= t.len() || !t.node(dir).is_dir() || t.is_deleted(dir) {
-        return (Vec::new(), 0);
+    ranked_children_until(t, dir, offset, limit, mode, || false).unwrap_or_default()
+}
+
+fn collect_ids(
+    ids: impl Iterator<Item = NodeId>,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Vec<NodeId>> {
+    let mut rows = Vec::with_capacity(ids.size_hint().0);
+    for id in ids {
+        if rows.len() & 255 == 0 && cancelled() {
+            return None;
+        }
+        rows.push(id);
     }
-    let mut ids = t.children(dir).collect::<Vec<_>>();
+    (!cancelled()).then_some(rows)
+}
+
+fn ranked_children_until(
+    t: &Tree,
+    dir: NodeId,
+    offset: usize,
+    limit: usize,
+    mode: SizeMode,
+    cancelled: impl Fn() -> bool,
+) -> Option<(Vec<NodeId>, usize)> {
+    if dir.index() >= t.len() || !t.node(dir).is_dir() || t.is_deleted(dir) {
+        return Some((Vec::new(), 0));
+    }
+    let mut ids = collect_ids(t.children(dir), &cancelled)?;
     let total = ids.len();
     if offset >= total || limit == 0 {
-        return (Vec::new(), total);
+        return Some((Vec::new(), total));
     }
     let end = offset.saturating_add(limit).min(total);
     // A total order keeps equal-sized entries on consistent pages. Cut off
@@ -645,9 +673,12 @@ fn ranked_children(
             ids[offset..].select_nth_unstable_by_key(end - offset, key);
         }
     }
+    if cancelled() {
+        return None;
+    }
     let page = &mut ids[offset..end];
     page.sort_unstable_by_key(key);
-    (page.to_vec(), total)
+    (!cancelled()).then(|| (page.to_vec(), total))
 }
 
 #[derive(serde::Serialize)]
@@ -668,6 +699,12 @@ struct ListPage {
     rev: u32,
 }
 
+fn page_failure(rev: u32, search: u32, error: &str) -> Buffer {
+    Buffer::json(json!({
+        "entries":[], "total":0, "hasMore":false, "rev":rev, "search":search, "error":error,
+    }))
+}
+
 /// The list needs only tree data. Leave filesystem probes, paths and
 /// recursive totals to the inspector and operation validation.
 /// # Safety
@@ -683,41 +720,109 @@ pub unsafe extern "C" fn ts_list_page(
     let Some(s) = (unsafe { session(h.cast()) }) else {
         return Buffer::json(Value::Null);
     };
-    // Returning to the classic directory list retires any prior sorted page.
-    s.order.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // Claim the same ticket as custom sorts before waiting on a tree writer.
+    let ticket = s.items_seq.fetch_add(1, Relaxed).wrapping_add(1);
+    let cancelled = || s.items_seq.load(Relaxed) != ticket;
     let t = s.tree.read().unwrap_or_else(|e| e.into_inner());
-    let (ids, total) = ranked_children(
-        &t,
-        NodeId(id),
-        offset as usize,
-        limit as usize,
-        mode(logical),
-    );
-    let has_more = (offset as usize).saturating_add(ids.len()) < total;
-    let entries = ids
-        .into_iter()
-        .map(|id| {
-            let n = t.node(id);
-            ListEntry {
-                id: id.0,
-                name: t.name_lossy(id),
-                disk: n.size(),
-                logical: n.logical(),
-                dir: n.is_dir(),
-            }
-        })
-        .collect();
+    let done = s.done.load(std::sync::atomic::Ordering::Acquire);
     let rev = s.rev.load(Relaxed);
+    let interrupted = || page_failure(rev, 0, "cancelled");
+    let key = PageKey {
+        view: NodeId(id),
+        search: 0,
+        rev,
+        sort: u32::from(logical),
+        ascending: false,
+    };
+    let (offset, limit) = (offset as usize, limit as usize);
+    let cached = {
+        let mut slot = s.order.lock().unwrap_or_else(|e| e.into_inner());
+        if cancelled() {
+            return interrupted();
+        }
+        slot.take()
+    };
+    let cached = cached.filter(|o| o.key == key);
+    let mut save = None;
+    // Share the same growing prefix as custom sorts on sequential loads.
+    // Keep the two-partition path for random access: a request for the last
+    // 100 rows must not sort all preceding rows. Never cache a partial scan.
+    let (ids, total) = if !done
+        || limit == 0
+        || offset > cached.as_ref().map_or(0, |o| o.sorted)
+        || key.view.index() >= t.len()
+        || !t.node(key.view).is_dir()
+        || t.is_deleted(key.view)
+    {
+        let Some(page) =
+            ranked_children_until(&t, key.view, offset, limit, mode(logical), cancelled)
+        else {
+            return interrupted();
+        };
+        page
+    } else {
+        let Some(mut order) =
+            cached.or_else(|| PageOrder::from_ids(key, t.children(key.view), &cancelled))
+        else {
+            return interrupted();
+        };
+        if cancelled() {
+            return interrupted();
+        }
+        let total = order.len();
+        let end = offset.saturating_add(limit).min(total);
+        order.rank_through(&t, end);
+        if cancelled() {
+            return interrupted();
+        }
+        let OrderedRows::Ids(ids) = &order.rows else {
+            unreachable!()
+        };
+        let page = ids[offset..end].to_vec();
+        if total > limit {
+            save = Some(order);
+        }
+        (page, total)
+    };
+    let has_more = offset.saturating_add(ids.len()) < total;
+    let mut entries = Vec::with_capacity(ids.len());
+    for id in ids {
+        if cancelled() {
+            return interrupted();
+        }
+        let n = t.node(id);
+        entries.push(ListEntry {
+            id: id.0,
+            name: t.name_lossy(id),
+            disk: n.size(),
+            logical: n.logical(),
+            dir: n.is_dir(),
+        });
+    }
     drop(t);
-    Buffer::new(
-        serde_json::to_vec(&ListPage {
-            entries,
-            total,
-            has_more,
-            rev,
-        })
-        .unwrap_or_default(),
-    )
+    if cancelled() {
+        return interrupted();
+    }
+    let data = serde_json::to_vec(&ListPage {
+        entries,
+        total,
+        has_more,
+        rev,
+    })
+    .unwrap_or_default();
+    if let Some(order) = save {
+        let mut slot = s.order.lock().unwrap_or_else(|e| e.into_inner());
+        if cancelled() {
+            return interrupted();
+        }
+        if s.rev.load(Relaxed) == rev {
+            *slot = Some(order);
+        }
+    }
+    if cancelled() {
+        return interrupted();
+    }
+    Buffer::new(data)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -768,6 +873,37 @@ fn item_modified(tree: &Tree, id: NodeId, can_stat: bool) -> Option<i64> {
     modified_ms(&tree.path(id), Some(identity))
 }
 
+// A directory date sort needs every child's timestamp. Index the rows
+// temporarily by inode to avoid a path reconstruction and lstat per file.
+// Unmatched entries (partial reads, hard links, replacements, missing
+// attributes and oversized directories) keep the checked per-row fallback.
+fn bulk_dates(tree: &Tree, dir: NodeId, rows: &mut [DatedId], cancelled: &impl Fn() -> bool) {
+    let mut index = HashMap::with_capacity(rows.len().min(DATE_LIMIT));
+    for (i, row) in rows.iter().take(DATE_LIMIT).enumerate() {
+        if cancelled() {
+            return;
+        }
+        if let Some((_, ino)) = tree.native_identity(row.id) {
+            index.insert(ino, i);
+        }
+    }
+    if !index.is_empty() {
+        let _ = scan::darwin::visit_modified(&tree.path(dir), |name, identity, ms| {
+            if cancelled() {
+                return false;
+            }
+            if let Some(&i) = index.get(&identity.1) {
+                let row = &mut rows[i];
+                if tree.native_identity(row.id) == Some(identity) && tree.name(row.id) == name {
+                    row.known = true;
+                    row.ms = ms;
+                }
+            }
+            true
+        });
+    }
+}
+
 fn rank_prefix<T>(
     rows: &mut [T],
     count: usize,
@@ -780,6 +916,19 @@ fn rank_prefix<T>(
 }
 
 impl PageOrder {
+    fn from_ids(
+        key: PageKey,
+        ids: impl Iterator<Item = NodeId>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Option<Self> {
+        Some(Self {
+            key,
+            rows: OrderedRows::Ids(collect_ids(ids, cancelled)?),
+            sorted: 0,
+            shown_dates: HashMap::new(),
+        })
+    }
+
     fn build(
         key: PageKey,
         tree: &Tree,
@@ -790,26 +939,40 @@ impl PageOrder {
         if cancelled() {
             return None;
         }
-        let rows = if key.sort == 3 {
-            let mut dates = Vec::with_capacity(ids.size_hint().0);
-            for id in ids {
+        if key.sort != 3 {
+            return Self::from_ids(key, ids, &cancelled);
+        }
+        let mut dates = Vec::with_capacity(ids.size_hint().0);
+        for id in ids {
+            if cancelled() {
+                return None;
+            }
+            dates.push(DatedId {
+                id,
+                known: false,
+                ms: 0,
+            });
+        }
+        if can_stat {
+            if key.search == 0 && dates.len() >= 256 {
+                bulk_dates(tree, key.view, &mut dates, &cancelled);
+            }
+            for row in &mut dates {
                 if cancelled() {
                     return None;
                 }
-                let time = item_modified(tree, id, can_stat);
-                dates.push(DatedId {
-                    id,
-                    known: time.is_some(),
-                    ms: time.unwrap_or_default(),
-                });
+                if row.known {
+                    continue;
+                }
+                if let Some(time) = item_modified(tree, row.id, true) {
+                    row.known = true;
+                    row.ms = time;
+                }
             }
-            OrderedRows::Dates(dates)
-        } else {
-            OrderedRows::Ids(ids.collect())
-        };
+        }
         Some(Self {
             key,
-            rows,
+            rows: OrderedRows::Dates(dates),
             sorted: 0,
             shown_dates: HashMap::new(),
         })
@@ -880,7 +1043,7 @@ impl PageOrder {
 
     // An FSEvent can update mtime without crossing a compact age bucket.
     // Check only precise times affected by this directory's refresh.
-    fn dates_changed(&self, tree: &Tree, path: &Path) -> bool {
+    fn dates_changed(&self, tree: &Tree, path: &Path, dates: &HashMap<NodeId, i64>) -> bool {
         if self.key.sort != 3 && self.shown_dates.is_empty() {
             return false;
         }
@@ -896,11 +1059,25 @@ impl PageOrder {
                     tree.node(id).parent
                 }
             });
+        // A sibling event with no aliases cannot affect this folder's order.
+        if self.key.search == 0
+            && dates.is_empty()
+            && directory
+                .is_some_and(|dir| dir != self.key.view && tree.node(dir).parent != self.key.view)
+        {
+            return false;
+        }
         let Ok(_policy) = scan::darwin::NoMaterialize::new() else {
             return false;
         };
         let changed = |id: NodeId, time: Option<i64>| {
-            directory.is_none_or(|dir| dir == id || dir == tree.node(id).parent)
+            // An alias may be outside the notified folder. At the memory
+            // cap, check any missing rows individually so no alias is lost.
+            if let Some(&ms) = dates.get(&id) {
+                return Some(ms) != time;
+            }
+            (dates.len() == DATE_LIMIT
+                || directory.is_none_or(|dir| dir == id || dir == tree.node(id).parent))
                 && item_modified(tree, id, true) != time
         };
         match &self.rows {
@@ -914,14 +1091,14 @@ impl PageOrder {
 }
 
 impl Session {
-    fn page_dates_changed(&self, path: &Path) -> bool {
+    fn page_dates_changed(&self, path: &Path, dates: &HashMap<NodeId, i64>) -> bool {
         // Never hold the cache mutex while reading filesystem metadata: a
         // concurrent search clear must not block on disk.
         let Some(order) = self.order.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return false;
         };
         let tree = self.tree.read().unwrap_or_else(|e| e.into_inner());
-        let changed = order.dates_changed(&tree, path);
+        let changed = order.dates_changed(&tree, path, dates);
         drop(tree);
         if !changed {
             let mut slot = self.order.lock().unwrap_or_else(|e| e.into_inner());
@@ -981,11 +1158,7 @@ pub unsafe extern "C" fn ts_items_page(
 ) -> Buffer {
     let session = unsafe { session(h.cast()) };
     let rev = session.map_or(0, |s| s.rev.load(Relaxed));
-    let failure = |error: &str| {
-        Buffer::json(json!({
-            "entries":[], "total":0, "hasMore":false, "rev":rev, "search":search, "error":error,
-        }))
-    };
+    let failure = |error: &str| page_failure(rev, search, error);
     let Some(s) = session else {
         return failure("closed");
     };
@@ -1113,11 +1286,24 @@ pub unsafe extern "C" fn ts_refresh(
         return Buffer::json(json!({"error":"scanning"}));
     }
     let path = Path::new(OsStr::from_bytes(unsafe { bytes(path, len) }));
-    match scan::darwin::refresh(&s.tree, path) {
-        Ok(changed) => {
+    let dates_for = s
+        .order
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|o| o.key.sort == 3 || !o.shown_dates.is_empty())
+        .map(|o| {
+            if o.key.search == 0 {
+                DateScope::Directory(o.key.view)
+            } else {
+                DateScope::Search
+            }
+        });
+    match scan::darwin::refresh_with_dates(&s.tree, path, dates_for) {
+        Ok((changed, dates)) => {
             // The compact tree may keep the same age byte after an mtime
             // change. A page displaying exact dates still needs a fresh read.
-            let changed = changed || s.page_dates_changed(path);
+            let changed = changed || s.page_dates_changed(path, &dates);
             if changed {
                 s.rev.fetch_add(1, Relaxed);
                 s.clear_search();
@@ -1632,26 +1818,297 @@ mod tests {
     }
 
     #[test]
-    fn modified_sort_uses_identity_checked_milliseconds_and_refreshes_within_an_age_bin() {
-        use std::{
-            fs,
-            time::{Duration, SystemTime, UNIX_EPOCH},
+    fn cancelled_default_page_keeps_previous_order_and_allows_retry() {
+        let mut tree = Tree::new(b"root");
+        for i in 0..1_003 {
+            tree.add_child(NodeId::ROOT, b"item", i % 29, i % 41, NodeFlags::NONE);
+        }
+        let h = ready(tree);
+        let page = |offset| read_json(unsafe { ts_list_page(h.raw(), 0, offset, 100, false) });
+        assert_eq!(row_ids(&page(0)).len(), 100);
+        for offset in [100, 900] {
+            let ticket = h.0.items_seq.load(Relaxed);
+            let barrier = h.0.tree.write().unwrap();
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| page(offset));
+                while h.0.items_seq.load(Relaxed) == ticket {
+                    std::thread::yield_now();
+                }
+                unsafe { ts_cancel_items(h.raw()) };
+                drop(barrier);
+                let cancelled = reader.join().unwrap();
+                assert_eq!(cancelled["error"], "cancelled");
+                assert_eq!(cancelled["search"], 0);
+                assert!(row_ids(&cancelled).is_empty());
+            });
+            assert!(h.0.order.lock().unwrap().is_some());
+            assert_eq!(row_ids(&page(offset)).len(), 100);
+        }
+        let consumed = std::cell::Cell::new(0);
+        let ids = (0..10_000)
+            .map(NodeId)
+            .inspect(|_| consumed.set(consumed.get() + 1));
+        assert!(collect_ids(ids, &|| consumed.get() >= 300).is_none());
+        assert!(consumed.get() < 600);
+    }
+
+    #[test]
+    fn default_size_pages_reuse_prefix_but_never_stale_or_partial_scans() {
+        let mut t = Tree::new(b"root");
+        for i in 0..1_003 {
+            t.add_child(NodeId::ROOT, b"item", i % 29, i % 41, NodeFlags::NONE);
+        }
+        let h = Handle(Arc::new(Session::new(t)));
+        let page = |offset, logical| {
+            let page = read_json(unsafe { ts_list_page(h.raw(), 0, offset, 100, logical) });
+            let tree = h.0.tree.read().unwrap();
+            let (expected, total) =
+                ranked_children(&tree, NodeId::ROOT, offset as usize, 100, mode(logical));
+            assert_eq!(
+                row_ids(&page),
+                expected.iter().map(|id| id.0).collect::<Vec<_>>()
+            );
+            assert_eq!(page["total"], total);
+            assert_eq!(page["hasMore"], offset as usize + expected.len() < total);
         };
-        struct Fixture(std::path::PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
+        page(0, true);
+        assert!(h.0.order.lock().unwrap().is_none());
+        h.0.done.store(true, Relaxed);
+        page(950, false);
+        assert!(h.0.order.lock().unwrap().is_none());
+        for logical in [false, true] {
+            let mut allocation = None;
+            for offset in [0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000] {
+                page(offset, logical);
+                let cached = h.0.order.lock().unwrap();
+                let order = cached.as_ref().unwrap();
+                let OrderedRows::Ids(rows) = &order.rows else {
+                    panic!()
+                };
+                assert_eq!(*allocation.get_or_insert(rows.as_ptr()), rows.as_ptr());
+                if offset == 200 {
+                    assert_eq!(order.sorted, 400);
+                }
             }
         }
+        h.0.tree
+            .write()
+            .unwrap()
+            .add_child(NodeId::ROOT, b"big", 10_000, 10_000, NodeFlags::NONE);
+        h.0.rev.fetch_add(1, Relaxed);
+        page(0, true);
+    }
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture() -> Fixture {
+        use std::time::{SystemTime, UNIX_EPOCH};
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path =
             std::env::temp_dir().join(format!("tessera-time-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        let _fixture = Fixture(path.clone());
-        let path = path.canonicalize().unwrap();
+        std::fs::create_dir(&path).unwrap();
+        Fixture(path.canonicalize().unwrap())
+    }
+
+    fn scanned(path: &Path) -> Handle {
+        let h = Handle(Arc::new(Session::new(Tree::for_path(path))));
+        scan::scan(
+            path,
+            &ScanOptions {
+                threads: 1,
+                ..Default::default()
+            },
+            &h.0.tree,
+            &h.0.progress,
+        )
+        .unwrap();
+        h.0.done.store(true, Relaxed);
+        h
+    }
+
+    #[test]
+    fn bulk_dates_are_path_checked_and_unchanged_age_edits_still_rerank() {
+        use std::{
+            fs,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let fixture = fixture();
+        let path = &fixture.0;
+        let base = 1_700_000_000_000;
+        let write = |name: &str, offset| {
+            fs::File::create(path.join(name))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_millis(base + offset))
+                .unwrap();
+        };
+        for i in 0..300 {
+            write(&format!("item-{i}"), i);
+        }
+        let h = scanned(path);
+        let page = h.page(0, 0, 1, 3, false);
+        assert_eq!(page["entries"][0]["modified"], base + 299);
+        let refresh = || {
+            let raw = path.as_os_str().as_bytes();
+            read_json(unsafe { ts_refresh(h.raw(), raw.as_ptr(), raw.len()) })
+        };
+        assert_eq!(refresh()["changed"], false);
+        write("item-0", 512);
+        assert_eq!(refresh()["changed"], true);
+        let page = h.page(0, 0, 1, 3, false);
+        assert_eq!(page["entries"][0]["name"], "item-0");
+        assert_eq!(page["entries"][0]["modified"], base + 512);
+        // The same inode under a different name must not be accepted.
+        fs::rename(path.join("item-0"), path.join("moved")).unwrap();
+        write("item-0", 513);
+        let page = h.page(0, 0, 300, 3, true);
+        for (i, row) in page["entries"].as_array().unwrap().iter().enumerate() {
+            if i == 299 {
+                assert_eq!(row["name"], "item-0");
+                assert_eq!(row["modified"], Value::Null);
+            } else {
+                assert_eq!(row["modified"], base + i as u64 + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn date_batches_preserve_hard_link_rows_and_never_follow_symlinks() {
+        use std::{
+            fs,
+            os::unix::fs::symlink,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let fixture = fixture();
+        let path = &fixture.0;
+        let original = path.join("original");
+        let ms = 1_700_000_000_321;
+        fs::File::create(&original)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(ms))
+            .unwrap();
+        fs::hard_link(&original, path.join("alias")).unwrap();
+        symlink("original", path.join("symlink")).unwrap();
+        // Long names force multiple 64 KiB batches.
+        for i in 0..256 {
+            fs::File::create(path.join(format!("{i:0190}"))).unwrap();
+        }
+        let h = scanned(path);
+        let page = h.page(0, 0, 300, 3, true);
+        let rows = page["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 259);
+        let tree = h.0.tree.read().unwrap();
+        let mut links = 0;
+        for row in rows {
+            let id = NodeId(row["id"].as_u64().unwrap() as u32);
+            assert_eq!(row["modified"], item_modified(&tree, id, true).unwrap());
+            match row["name"].as_str().unwrap() {
+                "original" | "alias" => {
+                    assert_eq!(row["modified"], ms);
+                    links += 1;
+                }
+                "symlink" => assert_ne!(row["modified"], ms),
+                _ => {}
+            }
+        }
+        assert_eq!(links, 2);
+        drop(tree);
+        let (changed, dates) = scan::darwin::refresh_with_dates(
+            &h.0.tree,
+            path,
+            Some(DateScope::Directory(NodeId::ROOT)),
+        )
+        .unwrap();
+        assert!(!changed);
+        // A filesystem without bulk support may legitimately return no dates.
+        for row in rows {
+            let id = NodeId(row["id"].as_u64().unwrap() as u32);
+            if let Some(ms) = dates.get(&id) {
+                assert_eq!(row["modified"], *ms);
+            }
+        }
+    }
+
+    #[test]
+    fn writes_to_a_hard_link_invalidate_exact_dates_in_another_directory() {
+        use std::{
+            fs,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let fixture = fixture();
+        let root = &fixture.0;
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let base = 1_700_000_000_000u64;
+        fs::File::create(a.join("first.txt"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(base))
+            .unwrap();
+        fs::hard_link(a.join("first.txt"), b.join("second.txt")).unwrap();
+        let h = scanned(root);
+        let (owner, other, alias, name, age) = {
+            let tree = h.0.tree.read().unwrap();
+            let first = tree.lookup_relative(b"a/first.txt").unwrap();
+            let second = tree.lookup_relative(b"b/second.txt").unwrap();
+            let (owner, alias) = if tree.node(first).flags.contains(NodeFlags::HARDLINK) {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            (
+                tree.path(owner),
+                tree.node(alias).parent,
+                alias,
+                tree.name_lossy(alias),
+                tree.age(alias),
+            )
+        };
+        let file = fs::File::open(&owner).unwrap();
+        let touch = |ms: u64| {
+            file.set_modified(UNIX_EPOCH + Duration::from_millis(base + ms))
+                .unwrap()
+        };
+        let refresh = || {
+            let raw = owner.parent().unwrap().as_os_str().as_bytes();
+            read_json(unsafe { ts_refresh(h.raw(), raw.as_ptr(), raw.len()) })
+        };
+        let folder = || read_json(unsafe { ts_items_page(h.raw(), other.0, 0, 0, 100, 3, false) });
+        assert_eq!(folder()["entries"][0]["modified"], base);
+        assert_eq!(refresh()["changed"], false);
+        touch(111);
+        assert_eq!(refresh()["changed"], true);
+        assert_eq!(folder()["entries"][0]["modified"], base + 111);
+        for (sort, ms) in [(3, 222), (2, 333)] {
+            let search = h.query(&name, false)["id"].as_u64().unwrap() as u32;
+            let page = h.page(search, 0, 100, sort, false);
+            assert_eq!(row_ids(&page), [alias.0]);
+            assert_eq!(page["entries"][0]["modified"], base + ms - 111);
+            assert_eq!(refresh()["changed"], false);
+            touch(ms);
+            assert_eq!(refresh()["changed"], true);
+            assert_eq!(h.page(search, 0, 100, sort, false)["error"], "staleSearch");
+            assert_eq!(h.0.tree.read().unwrap().age(alias), age);
+        }
+    }
+
+    #[test]
+    fn modified_sort_uses_identity_checked_milliseconds_and_refreshes_within_an_age_bin() {
+        use std::{
+            fs,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let fixture = fixture();
+        let path = fixture.0.clone();
         let a = path.join("a.txt");
         let b = path.join("b.txt");
         let base = 1_700_000_000_000u64;
@@ -1664,18 +2121,7 @@ mod tests {
         write(&b, 222);
         let unrelated = path.join("unrelated");
         fs::create_dir(&unrelated).unwrap();
-        let h = Handle(Arc::new(Session::new(Tree::for_path(&path))));
-        scan::scan(
-            &path,
-            &ScanOptions {
-                threads: 1,
-                ..Default::default()
-            },
-            &h.0.tree,
-            &h.0.progress,
-        )
-        .unwrap();
-        h.0.done.store(true, Relaxed);
+        let h = scanned(&path);
         let refresh = |directory: &Path| {
             let raw = directory.as_os_str().as_bytes();
             read_json(unsafe { ts_refresh(h.raw(), raw.as_ptr(), raw.len()) })
