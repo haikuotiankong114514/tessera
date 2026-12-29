@@ -197,8 +197,24 @@ struct Content: View {
             }
             Spacer()
             if store.listVisible {
-              Text(store.selectionSnapshot.summary)
-                .font(.caption).monospacedDigit().lineLimit(1).layoutPriority(1)
+              HStack(spacing: 8) {
+                if store.listLoadFailed {
+                  Button(tr("Retry", "重试")) { store.retryList() }
+                    .help(store.listProgress)
+                    .accessibilityLabel(tr("Retry loading files", "重新加载文件列表"))
+                }
+                if store.selection.isEmpty {
+                  Text(store.listProgress).foregroundStyle(.secondary)
+                } else {
+                  ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                      Text(store.listProgress).foregroundStyle(.secondary)
+                      Text(store.selectionSnapshot.summary)
+                    }.fixedSize()
+                    Text(store.selectionSnapshot.summary)
+                  }
+                }
+              }.font(.caption).monospacedDigit().lineLimit(1).layoutPriority(1)
             }
           }.font(.callout).padding(.horizontal, 14).padding(.vertical, 9)
           Divider()

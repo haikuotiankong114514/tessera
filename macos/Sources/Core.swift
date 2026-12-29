@@ -74,6 +74,7 @@ struct ListEntry: Decodable, Identifiable, Equatable {
 struct ListPage: Decodable {
   let entries: [ListEntry]
   let hasMore: Bool
+  let total: Int
   let rev: UInt32
 }
 
@@ -183,6 +184,38 @@ enum FinderAccess {
   }
 }
 
+// Cancel a superseded read before it can enter Rust on the shared serial
+// worker. A read already running can finish, but cannot publish stale data.
+@MainActor private final class LatestRead {
+  private var work: DispatchWorkItem?
+  private(set) var sequence: UInt64 = 0
+  var isBusy: Bool { work != nil }
+
+  func cancel() {
+    work?.cancel()
+    work = nil
+  }
+
+  func run<Value: Sendable>(
+    on worker: DispatchQueue, read: @escaping @Sendable () -> Value,
+    publish: @escaping @MainActor @Sendable (Value) -> Void
+  ) {
+    cancel()
+    sequence &+= 1
+    let ticket = sequence
+    let item = DispatchWorkItem { @Sendable [weak self] in
+      let value = read()
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.isBusy, self.sequence == ticket else { return }
+        self.work = nil
+        publish(value)
+      }
+    }
+    work = item
+    worker.async(execute: item)
+  }
+}
+
 @MainActor final class Store: NSObject, ObservableObject {
   @Published var showRenderStatus = false
   @Published var renderStatus: RenderStatus?
@@ -211,9 +244,9 @@ enum FinderAccess {
     didSet { updateLoadedSelectionCount() }
   }
   private var loadedSelectionCount = 0
-  private enum SelectionRefresh { case idle, reading, pending }
-  private var selectionRefresh = SelectionRefresh.idle
-  private(set) var selectionRequest: UInt64 = 0
+  private let selectionRead = LatestRead()
+  private var selectionPending = false
+  var selectionRequest: UInt64 { selectionRead.sequence }
   private var listRevision: UInt32?
   // A live refresh keeps a pending append. Hiding or changing size mode
   // cancels it and restores only the rows that were actually published.
@@ -221,7 +254,13 @@ enum FinderAccess {
   private var requestedRows = 0
   @Published private(set) var listLoading = false
   @Published private(set) var listHasMore = false
-  private var listRequest: UInt64 = 0
+  @Published private(set) var listTotal: Int?
+  @Published private(set) var listLoadFailed = false
+  private let listRead = LatestRead()
+  var readListPage: @Sendable (CoreHandle, UInt32, UInt32, UInt32, Bool) -> ListPage? = {
+    core, id, offset, limit, logical in
+    try? decode(ListPage.self, ts_list_page(core.pointer, id, offset, limit, logical))
+  }
   @Published var listVisible = false {
     didSet { if listVisible != oldValue { listVisibilityChanged() } }
   }
@@ -723,7 +762,8 @@ enum FinderAccess {
   }
   // Commit history only after the destination is known to be a live folder.
   // Repeated Back/Forward commands count from the last committed view.
-  private var navigationRequest: UInt64 = 0
+  private let destinationRead = LatestRead()
+  private let navigationRead = LatestRead()
   private var pendingSteps = 0
 
   func navigate(_ id: UInt32) { resolveNavigation([id], steps: 0) }
@@ -733,7 +773,7 @@ enum FinderAccess {
   private func travel(_ delta: Int) {
     let steps = pendingSteps + delta
     if steps == 0 {
-      navigationRequest &+= 1
+      destinationRead.cancel()
       pendingSteps = 0
       return
     }
@@ -743,10 +783,9 @@ enum FinderAccess {
   private func resolveNavigation(_ route: [UInt32], steps: Int) {
     let count = max(1, abs(steps))
     guard let core = handle, count <= route.count else { return }
-    navigationRequest &+= 1
     pendingSteps = steps
-    let request = navigationRequest, gen = generation, origin = view
-    worker.async { [weak self] in
+    let gen = generation, origin = view
+    destinationRead.run(on: worker) {
       var target = origin
       var visited = [UInt32]()
       var consumed = 0
@@ -758,41 +797,42 @@ enum FinderAccess {
         target = id
         if visited.count == count { break }
       }
-      DispatchQueue.main.async { [target, visited, consumed] in
-        guard let self, self.generation == gen, self.navigationRequest == request,
-          self.view == origin else { return }
-        self.pendingSteps = 0
-        if steps < 0 {
-          self.history.removeLast(consumed)
-          self.forward.append(contentsOf: visited)
-        } else if steps > 0 {
-          self.forward.removeLast(consumed)
-          self.history.append(contentsOf: visited)
-        } else if target != origin {
-          self.history.append(origin)
-          self.forward = []
-        }
-        guard target != origin else {
-          if steps != 0 { self.objectWillChange.send(); self.changed() }
-          return
-        }
-        self.switchView(to: target)
-        self.refreshNav()
+      return (target, visited, consumed)
+    } publish: { [weak self] result in
+      guard let self, self.generation == gen, self.view == origin else { return }
+      let (target, visited, consumed) = result
+      self.pendingSteps = 0
+      if steps < 0 {
+        self.history.removeLast(consumed)
+        self.forward.append(contentsOf: visited)
+      } else if steps > 0 {
+        self.forward.removeLast(consumed)
+        self.history.append(contentsOf: visited)
+      } else if target != origin {
+        self.history.append(origin)
+        self.forward = []
       }
+      guard target != origin else {
+        if steps != 0 { self.objectWillChange.send(); self.changed() }
+        return
+      }
+      self.switchView(to: target)
+      self.refreshNav()
     }
   }
 
   private func clearListContext() {
-    selectionRefresh = .idle
-    navigationRequest &+= 1
+    selectionRead.cancel()
+    selectionPending = false
+    destinationRead.cancel()
+    navigationRead.cancel()
     pendingSteps = 0
-    listRequest &+= 1
+    listRead.cancel()
     listWindow = 100
     requestedRows = 0
     listRevision = nil
     listLoading = false
-    listHasMore = false
-    entries = []
+    clearListRows()
     selection = []
     selected = nil
   }
@@ -819,16 +859,14 @@ enum FinderAccess {
   private func refreshSelection() {
     // The published selection is the latest pending snapshot. A tree refresh
     // must repeat validation even if the set of IDs has not changed.
-    if selectionRefresh != .idle {
-      selectionRefresh = .pending
+    if selectionRead.isBusy {
+      selectionPending = true
       return
     }
     guard !selection.isEmpty, let core = handle else { return }
-    selectionRefresh = .reading
-    selectionRequest &+= 1
-    let request = selectionRequest, gen = generation
+    let gen = generation
     let snapshot = selection
-    worker.async { [weak self] in
+    selectionRead.run(on: worker) {
       // A re-sort can move a selected file beyond the loaded prefix. Only
       // drop deleted IDs, without stat-ing every file in a multi-selection.
       var ids = Array(snapshot)
@@ -837,22 +875,21 @@ enum FinderAccess {
       }
       let live = count == ids.count ? snapshot : Set(ids.prefix(count))
       let result = live.min().flatMap { try? decode(Entry.self, ts_details(core.pointer, $0)) }
-      DispatchQueue.main.async {
-        guard let self, self.generation == gen, self.selectionRequest == request,
-          self.selectionRefresh != .idle else { return }
-        let pending = self.selectionRefresh == .pending
-        self.selectionRefresh = .idle
-        if pending {
-          self.refreshSelection()
-          return
-        }
-        guard self.selection == snapshot else { return }
-        if live != snapshot {
-          self.selection = live
-          self.changed()
-        }
-        if self.selected != result { self.selected = result }
+      return (live, result)
+    } publish: { [weak self] response in
+      guard let self, self.generation == gen else { return }
+      if self.selectionPending {
+        self.selectionPending = false
+        self.refreshSelection()
+        return
       }
+      guard self.selection == snapshot else { return }
+      let (live, result) = response
+      if live != snapshot {
+        self.selection = live
+        self.changed()
+      }
+      if self.selected != result { self.selected = result }
     }
   }
   func refreshNav() {
@@ -860,81 +897,103 @@ enum FinderAccess {
     let gen = generation
     let id = view
     let logical = logical
-    worker.async { [weak self] in
+    navigationRead.run(on: worker) { () -> (Nav, UInt32, [CategoryTotal])? in
       let nav = try? decode(Nav.self, ts_nav(core.pointer, id, logical))
-      guard let nav, let live = nav.crumbs.last?.id else { return }
+      guard let nav, let live = nav.crumbs.last?.id else { return nil }
       let categories =
         (try? decode([CategoryTotal].self, ts_categories(core.pointer, live, logical))) ?? []
-      DispatchQueue.main.async {
-        guard let self, self.generation == gen, self.view == id, self.logical == logical else { return }
-        if live != id {
-          // A watcher update removed the current folder or one of its parents.
-          self.history = []
-          self.forward = []
-          self.switchView(to: live)
-        }
-        self.up = nav.up
-        self.crumbs = nav.crumbs
-        self.categories = categories
+      return (nav, live, categories)
+    } publish: { [weak self] response in
+      guard let self, self.generation == gen, self.view == id, self.logical == logical,
+        let (nav, live, categories) = response else { return }
+      if live != id {
+        // A watcher update removed the current folder or one of its parents.
+        self.history = []
+        self.forward = []
+        self.switchView(to: live)
       }
+      self.up = nav.up
+      self.crumbs = nav.crumbs
+      self.categories = categories
     }
   }
 
   private func listVisibilityChanged() {
-    if !listVisible { entries = [] }
     loadList(reset: true)
+  }
+
+  var listProgress: String {
+    if listLoadFailed { return tr("Couldn’t load files", "文件列表加载失败") }
+    guard let total = listTotal else {
+      return listLoading ? tr("Loading…", "正在加载…") : ""
+    }
+    let count = entries.count
+    if count < total {
+      return tr("\(count.formatted()) of \(total.formatted()) loaded",
+                "已加载 \(count.formatted()) / \(total.formatted()) 项")
+    }
+    return tr(total == 1 ? "1 item" : "\(total.formatted()) items", "共 \(total.formatted()) 项")
+  }
+
+  func retryList() {
+    guard listLoadFailed && listVisible && !listLoading else { return }
+    loadList(reset: entries.isEmpty)
+  }
+
+  private func clearListRows() {
+    if listLoadFailed { listLoadFailed = false }
+    if !entries.isEmpty { entries = [] }
+    if listHasMore { listHasMore = false }
+    if listTotal != nil { listTotal = nil }
   }
 
   func loadList(reset: Bool, minimumRows: Int = 100) {
     if reset {
-      listRequest &+= 1
       listRevision = nil
       requestedRows = 0
       if !listVisible || handle == nil {
+        listRead.cancel()
         listLoading = false
-        listHasMore = false
+        clearListRows()
         return
       }
     } else if listLoading || !listHasMore || isScanning {
       return
     }
     guard listVisible, let core = handle else { return }
+    if listLoadFailed { listLoadFailed = false }
     listLoading = true
-    let request = listRequest
     let gen = generation
     let id = view
     let logical = logical
     let offset = reset ? 0 : entries.count
     let limit = reset ? max(listWindow, minimumRows) : 100
     requestedRows = offset + limit
-    worker.async { [weak self] in
-      let page = try? decode(
-        ListPage.self, ts_list_page(core.pointer, id, UInt32(offset), UInt32(limit), logical))
-      DispatchQueue.main.async {
-        guard let self, self.generation == gen, self.listRequest == request else { return }
-        self.requestedRows = 0
-        self.listLoading = false
-        guard self.listVisible, self.view == id, self.logical == logical else { return }
-        guard let page else {
-          if reset {
-            self.entries = []
-            self.listHasMore = false
-          }
-          return
-        }
-        if reset {
-          if self.entries != page.entries { self.entries = page.entries }
-        } else if self.listRevision == page.rev {
-          self.entries += page.entries
-        } else {
-          // Re-rank the prefix including the requested page in one snapshot.
-          self.loadList(reset: true, minimumRows: offset + limit)
-          return
-        }
-        self.listWindow = max(100, self.entries.count)
-        self.listRevision = page.rev
-        if self.listHasMore != page.hasMore { self.listHasMore = page.hasMore }
+    listRead.run(on: worker) { [readListPage] in
+      readListPage(core, id, UInt32(offset), UInt32(limit), logical)
+    } publish: { [weak self] page in
+      guard let self, self.generation == gen else { return }
+      self.requestedRows = 0
+      self.listLoading = false
+      guard self.listVisible, self.view == id, self.logical == logical else { return }
+      guard let page else {
+        if reset { self.clearListRows() }
+        self.listLoadFailed = true
+        return
       }
+      if reset {
+        if self.entries != page.entries { self.entries = page.entries }
+      } else if self.listRevision == page.rev {
+        self.entries += page.entries
+      } else {
+        // Re-rank the prefix including the requested page in one snapshot.
+        self.loadList(reset: true, minimumRows: offset + limit)
+        return
+      }
+      self.listWindow = max(100, self.entries.count)
+      self.listRevision = page.rev
+      if self.listTotal != page.total { self.listTotal = page.total }
+      if self.listHasMore != page.hasMore { self.listHasMore = page.hasMore }
     }
   }
   func scheduleDirty() {
@@ -1227,7 +1286,7 @@ enum FinderAccess {
     let outsideList: Int?  // No pagination boundary when browsing the map alone.
 
     var summary: String {
-      guard let outsideList else { return tr("\(ids.count) selected", "已选 \(ids.count) 项") }
+      guard let outsideList, outsideList > 0 else { return tr("\(ids.count) selected", "已选 \(ids.count) 项") }
       return tr(
         "\(ids.count) selected · \(outsideList) outside loaded rows",
         "已选 \(ids.count) 项 · \(outsideList) 项未加载")

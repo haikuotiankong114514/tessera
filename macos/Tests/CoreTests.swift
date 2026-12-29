@@ -167,14 +167,30 @@ import Foundation
     let folder = root.appendingPathComponent("pages", isDirectory: true)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: folder) }
-    for i in 0..<215 {
-      try Data(repeating: 1, count: i % 4 + 1).write(to: folder.appendingPathComponent("f-\(i)"))
+    func addFiles(_ indices: Range<Int>) throws {
+      for i in indices {
+        try Data(repeating: 1, count: i % 4 + 1).write(to: folder.appendingPathComponent("f-\(i)"))
+      }
     }
+    try addFiles(0..<100)
     let store = Store(volumeReader: { ([], []) })
-    defer { store.close() }
+    defer {
+      store.close()
+      assert(store.listTotal == nil)
+    }
     store.listVisible = true
     store.start(folder)
     try wait { store.status.done && store.entries.count == 100 && !store.listLoading }
+    assert(store.listTotal == 100 && !store.listHasMore)
+    store.monitor?.stop()
+    try addFiles(100..<215)
+    store.rescan()
+    assert(store.listTotal == nil && store.entries.isEmpty)
+    try wait { store.status.done && store.entries.count == 100 && !store.listLoading }
+    assert(store.listTotal == 215 && store.listHasMore)
+    var totals = [Int?]()
+    let observer = store.$listTotal.sink { totals.append($0) }
+    defer { observer.cancel() }
     store.loadList(reset: false)
     store.setLogical(true) // supersede the pending append with a new first page
     try wait { !store.listLoading }
@@ -182,12 +198,114 @@ import Foundation
     store.loadList(reset: false)
     store.loadList(reset: false)
     try wait { !store.listLoading }
-    assert(store.entries.count == 200)
+    assert(store.entries.count == 200 && store.listTotal == 215)
     store.loadList(reset: false)
+    assert(store.listTotal == 215 && store.listLoading)
     try wait { !store.listLoading }
     assert(store.entries.count == 215 && Set(store.entries.map(\.id)).count == 215)
-    assert(!store.listHasMore)
+    assert(!store.listHasMore && store.listTotal == 215 && totals == [215])
     assert(store.entries.map(\.logical) == store.entries.map(\.logical).sorted(by: >))
+    try testQueuedListReads(in: folder)
+  }
+
+  @MainActor static func testQueuedListReads(in folder: URL) throws {
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.start(folder)
+    try wait { store.status.done && !store.pollBusy }
+    store.monitor?.stop()
+    let read = store.readListPage
+    let calls = DispatchSemaphore(value: 0)
+    store.readListPage = { core, id, offset, limit, logical in
+      calls.signal()
+      return read(core, id, offset, limit, logical)
+    }
+
+    // Hold the serial worker until every request is queued. Count actual
+    // page reads, not just the ones whose results reach the UI.
+    func queued(_ expected: Int, _ changes: () -> Void) throws {
+      let gate = DispatchSemaphore(value: 0), drained = DispatchSemaphore(value: 0)
+      store.worker.async { _ = gate.wait(timeout: .now() + 20) }
+      changes()
+      store.worker.async { DispatchQueue.main.async { drained.signal() } }
+      gate.signal()
+      try wait { drained.wait(timeout: .now()) == .success }
+      for _ in 0..<expected { assert(calls.wait(timeout: .now()) == .success) }
+      assert(calls.wait(timeout: .now()) == .timedOut)
+      assert(!store.listLoading)
+    }
+
+    try queued(0) {
+      for _ in 0..<100 {
+        store.listVisible = true
+        store.listVisible = false
+      }
+    }
+    assert(store.entries.isEmpty && !store.listHasMore)
+    try queued(1) {
+      store.listVisible = true
+      for _ in 0..<99 { store.setLogical(!store.logical) }
+    }
+    assert(store.logical && store.entries.count == 100 && store.listHasMore)
+    try queued(1) {
+      store.loadList(reset: false)
+      store.loadList(reset: false)
+    }
+    assert(store.entries.count == 200 && store.listHasMore)
+    let selected = store.entries.last!.id
+    try queued(1) {
+      store.loadList(reset: false)
+      store.select([selected])
+      store.listVisible = false
+      assert(store.listTotal == nil)
+      store.listVisible = true
+    }
+    assert(store.entries.count == 200 && store.selected?.id == selected && store.listTotal == 215)
+
+    // Supersede an append that already entered the reader. The replacement
+    // has the same generation, view and size mode, so only its ticket differs.
+    let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+    store.readListPage = { core, id, offset, limit, logical in
+      let page = read(core, id, offset, limit, logical)
+      entered.signal()
+      _ = resume.wait(timeout: .now() + 20)
+      // Tag the obsolete reply to detect even a transient stale total.
+      return page.map {
+        ListPage(entries: $0.entries, hasMore: $0.hasMore, total: $0.total + 1, rev: $0.rev)
+      }
+    }
+    var counts = [Int]()
+    let observer = store.$entries.sink { counts.append($0.count) }
+    var totals = [Int?]()
+    let totalObserver = store.$listTotal.sink { totals.append($0) }
+    defer { observer.cancel(); totalObserver.cancel() }
+    store.loadList(reset: false)
+    try wait { entered.wait(timeout: .now()) == .success }
+    store.readListPage = read
+    store.loadList(reset: true)
+    resume.signal()
+    try wait { !store.listLoading }
+    assert(!counts.contains(215) && store.entries.count == 200 && store.listHasMore)
+    assert(totals == [215])
+    store.readListPage = { _, _, _, _, _ in nil }
+    store.loadList(reset: false)
+    try wait { !store.listLoading }
+    assert(store.listTotal == 215 && store.entries.count == 200 && store.listLoadFailed)
+    store.readListPage = read
+    store.retryList()
+    try wait { !store.listLoading }
+    assert(!store.listLoadFailed && store.entries.count == 215 && !store.listHasMore)
+    assert(store.listProgress.contains("215"))
+    store.readListPage = { _, _, _, _, _ in nil }
+    store.loadList(reset: true)
+    try wait { !store.listLoading }
+    assert(store.listTotal == nil && store.entries.isEmpty && !store.listHasMore && store.listLoadFailed)
+    store.readListPage = read
+    store.retryList()
+    try wait { !store.listLoading }
+    assert(!store.listLoadFailed && store.entries.count == 215 && store.listTotal == 215)
+    store.listVisible = false
+    assert(store.listProgress.isEmpty && !store.listLoadFailed)
   }
 
   @MainActor static func testQueuedSelection(in root: URL) throws {
@@ -360,6 +478,7 @@ import Foundation
       guard let store, firstView == nil, store.view == parentID else { return }
       firstView = store.view
       assert(store.entries.isEmpty && store.selection.isEmpty && store.crumbs.isEmpty)
+      assert(store.listTotal == nil)
     }
     store.select([parentID])
     store.navigate(parentID)
@@ -385,6 +504,7 @@ import Foundation
     try Data(repeating: 2, count: 8192).write(to: child.appendingPathComponent("large"))
     try refresh(current)
     assert(store.entries.count == 200 && store.entries.first?.name == "large")
+    assert(store.listTotal == 216)
 
     // The tree can advance before the UI has polled the new revision.
     try Data(repeating: 3, count: 16384).write(to: child.appendingPathComponent("larger"))
@@ -398,6 +518,7 @@ import Foundation
     assert(!store.listHasMore)
     let exact = try decode(ListPage.self, ts_list_page(core.pointer, childID, 117, 100, true))
     assert(exact.entries.count == 100 && !exact.hasMore)
+    assert(exact.total == 217 && store.listTotal == 217)
     store.select([store.entries[0].id])
     try wait { store.selected != nil }
     try fm.removeItem(at: parent)
