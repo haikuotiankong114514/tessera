@@ -1,0 +1,421 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { encodeLayout, Kind, type Rect } from './lib/backend/codec';
+
+// Drive the same entry point as WKWebView, keeping the real codec, engine,
+// hit testing, selection and layout scheduling. No WebKit or GPU timing here.
+const initial = {
+  generation: 1, view: 0, rev: 1, logical: false, ready: true, active: true,
+  scanning: false, showStats: false, traceLayouts: false, reduced: true, selection: [] as number[],
+  scheme: 'light', accent: '#0066ff', lang: 'en',
+};
+type Bridge = {
+  update(state: typeof initial): void;
+  measure(): { requests: number; layoutBytes: number; layoutTrace: { outcome: string }[];
+    errors: string[]; stats: { rects: number } };
+  dispose(): void;
+};
+
+function tile(id: number, x: number, name = 'item'): Rect {
+  return { id, x, name, parent: 0, target: id, kind: Kind.File, y: 0, w: 100, h: 80,
+    count: 0, size: 123, cat: 0, depth: 1, flags: 0, header: 0, hit: 0, age: 0 };
+}
+const folder = { ...tile(3, 200, 'folder'), kind: Kind.DirLeaf, target: 31 };
+const layout = (rects: Rect[], view = 0) =>
+  encodeLayout({ rects, view, rev: 1, bytesPerPx: 1, search: 0 });
+
+async function mount() {
+  vi.resetModules();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const posts: { action: string; ids?: number[] }[] = [];
+  const webkit = { messageHandlers: { tessera: { postMessage: (value: typeof posts[number]) => posts.push(value) } } };
+  const page = { webkit, setTimeout, clearTimeout, tessera: undefined as Bridge | undefined };
+  vi.stubGlobal('window', page);
+  const ctx = { clearRect() {}, drawImage() {}, setTransform() {} };
+  const canvas = () => Object.assign(new EventTarget(), {
+    width: 0, height: 0, style: {}, focus() {}, getContext: (type: string) => type === '2d' ? ctx : null,
+  });
+  const map = canvas();
+  const message = { textContent: '' };
+  const tip = { hidden: true, textContent: '', offsetWidth: 72, offsetHeight: 20, style: {} };
+  const nodes = new Map<string, unknown>([['#map', map], ['#gpu', canvas()], ['#message', message], ['#tip', tip]]);
+  vi.stubGlobal('document', { documentElement: { style: {} }, createElement: canvas,
+    querySelector: (selector: string) => nodes.get(selector) });
+  vi.stubGlobal('Path2D', class {});
+  let frameID = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+    frames.set(++frameID, cb);
+    return frameID;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => { frames.delete(id); });
+  function draw(time: number) {
+    // Painter and timing callbacks share a frame. Newly requested work waits
+    // for the next frame, and an earlier callback can cancel a later one.
+    for (const id of [...frames.keys()]) {
+      const callback = frames.get(id);
+      frames.delete(id);
+      callback?.(time);
+    }
+  }
+  let notifyResize: () => void;
+  const disconnect = vi.fn();
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(cb: () => void) { notifyResize = cb; }
+    observe() {}
+    disconnect = disconnect;
+  });
+  const scale = new EventTarget();
+  vi.stubGlobal('matchMedia', () => scale);
+  vi.stubGlobal('innerWidth', 640);
+  vi.stubGlobal('innerHeight', 360);
+  vi.stubGlobal('devicePixelRatio', 1);
+  const calls: { url: URL; signal?: AbortSignal | null; resolve: (response: Response) => void }[] = [];
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => new Promise<Response>(resolve => {
+    calls.push({ url: new URL(url), signal: init?.signal, resolve });
+  }));
+  await import('./macos');
+  const api = page.tessera!;
+  let state = initial;
+  function update(changes: Partial<typeof initial> = {}) {
+    state = { ...state, ...changes };
+    api.update(state);
+  }
+  function resize(width: number, height = 360) {
+    vi.stubGlobal('innerWidth', width);
+    vi.stubGlobal('innerHeight', height);
+    notifyResize();
+  }
+  function input(type: string, x: number, extra: Partial<MouseEvent & KeyboardEvent> = {}) {
+    const event = Object.assign(new Event(type, { cancelable: true }), { button: 0, offsetX: x, offsetY: 40 }, extra);
+    map.dispatchEvent(event);
+    return event;
+  }
+  async function reply(index: number, body: ArrayBuffer | string | null, status = 200) {
+    calls[index].resolve(new Response(body, { status }));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  const query = (index: number) => Object.fromEntries(calls[index].url.searchParams);
+  return { api, update, posts, calls, query, reply, resize, scale, disconnect, map, message, tip, input, draw, frames };
+}
+
+let web: Awaited<ReturnType<typeof mount>>;
+beforeEach(async () => { web = await mount(); });
+afterEach(() => {
+  web?.api.dispose();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe('macOS layout bridge', () => {
+  it('waits for a ready active scan and nonzero size, then requests only the newest view', async () => {
+    const { update, calls, posts, query, resize, reply } = web;
+    expect(posts).toMatchObject([{ action: 'ready' }]);
+    update({ ready: false });
+    update({ ready: true, active: false });
+    update({ view: 4, rev: 2 });
+    resize(0);
+    update({ active: true });
+    expect(calls).toHaveLength(0);
+    resize(800);
+    expect(calls).toHaveLength(1);
+    expect(query(0)).toMatchObject({ generation: '1', view: '4', force: 'true', width: '800', height: '360' });
+    await reply(0, layout([], 4));
+    update({ active: false });
+    update({ rev: 3 });
+    update({ rev: 4 });
+    expect(calls).toHaveLength(1);
+    update({ active: true });
+    expect(query(1).force).toBe('false');
+    await reply(1, null, 204);
+  });
+
+  it('coalesces resizes, drops the old geometry and re-requests on a scale change', async () => {
+    const { api, calls, query, reply, resize, scale, map } = web;
+    web.update();
+    resize(720);
+    resize(800);
+    expect(calls).toHaveLength(1);
+    await reply(0, layout([folder]));
+    expect(api.measure().stats.rects).toBe(0);
+    expect(query(1)).toMatchObject({ width: '800', force: 'true' });
+    await reply(1, layout([tile(1, 0), folder]));
+    expect(api.measure()).toMatchObject({ requests: 1, stats: { rects: 2 } });
+    resize(800);
+    expect(calls).toHaveLength(2);
+    vi.stubGlobal('devicePixelRatio', 2);
+    scale.dispatchEvent(new Event('change'));
+    expect(map.width).toBe(1600);
+    expect(query(2)).toMatchObject({ width: '800', force: 'true' });
+    await reply(2, layout([]));
+  });
+
+  it('rejects stale layouts and errors across navigation, size mode changes and rescans', async () => {
+    const { api, calls, query, reply, update, input, posts } = web;
+    update();
+    await reply(0, layout([folder]));
+    update({ view: 31 });
+    update({ view: 40 });
+    update({ logical: true });
+    input('pointerdown', 250);
+    input('dblclick', 250);
+    input('contextmenu', 250);
+    input('keydown', 0, { key: 'ArrowRight' });
+    expect(posts).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    await reply(1, layout([tile(42, 0)], 31));
+    expect(query(2)).toMatchObject({ view: '40', logical: 'true', force: 'true' });
+    update({ generation: 2, view: 0 });
+    expect(api.measure().stats.rects).toBe(0);
+    await reply(2, null, 409);
+    expect(query(3)).toMatchObject({ generation: '2', view: '0' });
+    await reply(3, layout([tile(99, 0)]));
+    expect(api.measure()).toMatchObject({ requests: 2, errors: [] });
+    input('pointerdown', 50);
+    expect(posts.at(-1)).toMatchObject({ action: 'select', ids: [99], generation: 2, view: 0, logical: true });
+  });
+
+  it('refreshes empty-state text after a 200 then a 204, including language changes', async () => {
+    const { update, message, reply, query, calls, api } = web;
+    update({ scanning: true });
+    expect(query(0)).not.toHaveProperty('trace');
+    await reply(0, layout([]));
+    expect(message.textContent).toBe('Discovering files…');
+    update({ scanning: false });
+    expect(query(1).force).toBe('false');
+    await reply(1, null, 204);
+    expect(message.textContent).toBe('No files to display');
+    update({ lang: 'zh-CN' });
+    expect(message.textContent).toBe('这里没有可显示的文件');
+    expect(calls).toHaveLength(2);
+    update({ rev: 2 });
+    await reply(2, layout([folder]));
+    expect(message.textContent).toBe('');
+    expect(api.measure().errors).toEqual([]);
+    expect(api.measure().layoutTrace).toEqual([]);
+  });
+
+  it('reports malformed layout bytes and permits a clean retry on the next revision', async () => {
+    const { api, posts, reply, update, query } = web;
+    update();
+    await reply(0, new ArrayBuffer(3));
+    expect(posts.at(-1)).toMatchObject({ action: 'error', message: expect.stringContaining('too short') });
+    update({ rev: 2 });
+    expect(query(1).force).toBe('true');
+    const bytes = layout([folder]);
+    await reply(1, bytes);
+    expect(api.measure()).toMatchObject({ requests: 1, layoutBytes: bytes.byteLength, stats: { rects: 1 } });
+  });
+
+  it('sends statistics only while diagnostics are enabled, including an immediate snapshot', async () => {
+    const { update, posts, reply, draw, calls } = web;
+    update();
+    await reply(0, layout([]));
+    draw(10);
+    expect(posts).toHaveLength(1);
+    update({ showStats: true });
+    expect(posts.at(-1)).toMatchObject({ action: 'render-status', stats: { rects: 0 } });
+    draw(310);
+    expect(posts.filter(p => p.action === 'render-status')).toHaveLength(2);
+    update({ showStats: false });
+    draw(610);
+    expect(posts.filter(p => p.action === 'render-status')).toHaveLength(2);
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each(['traceLayouts', 'showStats'] as const)('traces accepted and unchanged layouts with %s', async key => {
+    const { api, update, reply, query, posts } = web;
+    update({ [key]: true, view: 12 });
+    await reply(0, layout([tile(4, 0)], 12));
+    update({ rev: 2 });
+    await reply(1, null, 204);
+    expect(query(0).trace).toMatch(/^\d+$/);
+    expect(query(1).trace).toMatch(/^\d+$/);
+    expect(query(0).trace).not.toEqual(query(1).trace);
+    const details = { generation: 1, view: 12, width: 640, height: 360, roundTripMs: expect.any(Number) };
+    expect(api.measure().layoutTrace).toMatchObject([
+      { ...details, id: Number(query(0).trace), force: true, status: 200, outcome: 'applied',
+        decodedMs: expect.any(Number), applyMs: expect.any(Number) },
+      { ...details, id: Number(query(1).trace), force: false, status: 204, outcome: 'unchanged' },
+    ]);
+    expect(api.measure().requests).toBe(1);
+    expect(posts.some(p => p.action === 'render-status')).toBe(key === 'showStats');
+    update({ [key]: false, rev: 3 });
+    expect(query(2)).not.toHaveProperty('trace');
+    await reply(2, null, 204);
+    expect(api.measure().layoutTrace).toEqual([]);
+  });
+
+  it('times the first callback after apply independently of request latency, only for a 200', async () => {
+    const { api, update, reply, draw, frames, posts } = web;
+    update({ showStats: true });
+    await vi.advanceTimersByTimeAsync(40);
+    await reply(0, layout([]));
+    expect(api.measure().layoutTrace[0]).not.toHaveProperty('nextFrameMs');
+    expect(frames.size).toBe(2);
+    await vi.advanceTimersByTimeAsync(12);
+    draw(52);
+    expect(api.measure().layoutTrace[0]).toMatchObject({ roundTripMs: 40, nextFrameMs: 12 });
+    expect(posts.filter(p => p.action === 'render-status')).toHaveLength(2);
+    update({ rev: 2 });
+    await reply(1, null, 204);
+    await vi.advanceTimersByTimeAsync(8);
+    draw(60);
+    expect(api.measure().layoutTrace[1]).not.toHaveProperty('nextFrameMs');
+  });
+
+  it('isolates late frame callbacks and in-flight responses when tracing is closed and reopened', async () => {
+    const { api, update, reply, draw, query } = web;
+    update({ showStats: true });
+    await reply(0, layout([]));
+    const oldSample = api.measure().layoutTrace[0];
+    update({ rev: 2 });
+    update({ showStats: false });
+    update({ showStats: true, rev: 3 });
+    await reply(1, layout([]));
+    expect(api.measure().layoutTrace).toEqual([]);
+    await reply(2, layout([]));
+    await vi.advanceTimersByTimeAsync(15);
+    draw(15);
+    expect(oldSample).not.toHaveProperty('nextFrameMs');
+    expect(api.measure().layoutTrace).toMatchObject([{ id: Number(query(2).trace), nextFrameMs: 15 }]);
+  });
+
+  it('does not publish delayed timings, statistics or new work after disposal', async () => {
+    const { api, update, reply, draw, calls, posts, resize } = web;
+    update({ showStats: true });
+    await reply(0, layout([]));
+    const sample = api.measure().layoutTrace[0];
+    const count = posts.length;
+    api.dispose();
+    update({ rev: 2 });
+    resize(710);
+    await vi.advanceTimersByTimeAsync(20);
+    draw(20);
+    expect(sample).not.toHaveProperty('nextFrameMs');
+    expect(calls).toHaveLength(1);
+    expect(posts).toHaveLength(count);
+  });
+
+  it('keeps a bounded trace and excludes late samples after a scan change or opt-out', async () => {
+    const { api, update, reply, query } = web;
+    update({ traceLayouts: true });
+    await reply(0, layout([]));
+    for (let i = 1; i <= 120; i++) {
+      update({ rev: i + 1 });
+      await reply(i, null, 204);
+    }
+    const trace = api.measure().layoutTrace;
+    expect(trace).toHaveLength(120);
+    expect(trace[0]).toMatchObject({ id: Number(query(1).trace), outcome: 'unchanged' });
+    update({ rev: 122 });
+    update({ generation: 2 });
+    await reply(121, null, 204);
+    expect(api.measure().layoutTrace).toEqual([]);
+    expect(query(122).generation).toBe('2');
+    update({ traceLayouts: false });
+    await reply(122, layout([folder]));
+    expect(api.measure().layoutTrace).toEqual([]);
+    expect(api.measure().stats.rects).toBe(1);
+  });
+
+  it('attributes discarded and failed responses to their original view and dimensions', async () => {
+    const { api, resize, reply, update } = web;
+    update({ traceLayouts: true });
+    resize(900);
+    update({ view: 8 });
+    await reply(0, layout([folder]));
+    await reply(1, null, 500);
+    expect(api.measure().layoutTrace).toMatchObject([
+      { view: 0, width: 640, status: 200, outcome: 'stale' },
+      { view: 8, width: 900, status: 500, outcome: 'error' },
+    ]);
+    expect(api.measure().requests).toBe(0);
+    expect(api.measure().errors).toHaveLength(1);
+  });
+
+  it('drops an in-flight response and pending navigation on disposal', async () => {
+    const { update, calls, disconnect, reply, api } = web;
+    update();
+    update({ view: 10 });
+    api.dispose();
+    await reply(0, layout([folder]));
+    expect(disconnect).toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+    expect(api.measure().requests).toBe(0);
+  });
+});
+
+describe('macOS map interaction', () => {
+  it('excludes a departing folder from Enter and Shift selection while animating a live removal', async () => {
+    const { input, reply, posts, update } = web;
+    update({ reduced: false });
+    await reply(0, layout([tile(1, 0), tile(2, 100), folder]));
+    input('pointerdown', 250);
+    update({ rev: 2, selection: [3] });
+    await reply(1, layout([tile(1, 0), tile(2, 100)]));
+    // No frame has run yet. The old folder is still present for the exit animation.
+    input('keydown', 0, { key: 'Enter' });
+    input('pointerdown', 50, { shiftKey: true });
+    expect(posts.slice(1)).toMatchObject([
+      { action: 'select', ids: [3] },
+      { action: 'select', ids: [1] },
+    ]);
+  });
+
+  it.each(['resize', 'inactive', 'not ready', 'dispose'])('invalidates hover and input on %s', async state => {
+    const { api, update, reply, input, tip, resize, posts } = web;
+    update({ view: 17 });
+    await reply(0, layout([folder], 17));
+    input('pointermove', 250);
+    expect(tip.textContent).toBe('folder');
+    if (state === 'resize') resize(720);
+    else if (state === 'inactive') update({ active: false });
+    else if (state === 'not ready') update({ ready: false });
+    else api.dispose();
+    expect(tip.hidden).toBe(true);
+    input('pointermove', 250);
+    input('pointerdown', 250);
+    input('contextmenu', 250);
+    input('dblclick', 250);
+    input('keydown', 0, { key: 'ArrowLeft' });
+    expect(tip.hidden).toBe(true);
+    expect(posts).toHaveLength(1);
+    if (state === 'resize') await reply(1, layout([], 17));
+  });
+
+  it('uses real hit testing, sibling ranges, command toggles, keyboard navigation and context selection', async () => {
+    const { input, reply, posts } = web;
+    web.update();
+    await reply(0, layout([tile(1, 0), tile(2, 100), folder]));
+    input('pointerdown', 50);
+    input('pointerdown', 250, { shiftKey: true });
+    input('pointerdown', 150, { metaKey: true });
+    input('contextmenu', 150);
+    input('keydown', 0, { key: 'ArrowRight' });
+    input('keydown', 0, { key: 'Enter' });
+    input('dblclick', 50);
+    input('dblclick', 250);
+    input('keydown', 0, { key: 'Escape' });
+    expect(posts.slice(1)).toMatchObject([
+      { action: 'select', ids: [1] }, { action: 'select', ids: [1, 2, 3] },
+      { action: 'select', ids: [1, 3] }, { action: 'select', ids: [2] }, { action: 'context' },
+      { action: 'select', ids: [3] }, { action: 'navigate', id: 31 }, { action: 'navigate', id: 31 },
+      { action: 'select', ids: [] },
+    ]);
+  });
+
+  it('aborts a deferred name lookup when the pointer leaves and ignores its late response', async () => {
+    const { calls, input, reply, tip } = web;
+    web.update();
+    await reply(0, layout([tile(1, 0, '')]));
+    input('pointermove', 50);
+    await vi.advanceTimersByTimeAsync(59);
+    expect(calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls[1].url.pathname).toBe('/tile-name');
+    input('pointerleave', 50);
+    expect(calls[1].signal?.aborted).toBe(true);
+    await reply(1, 'late name');
+    expect(tip.hidden).toBe(true);
+  });
+});

@@ -18,13 +18,15 @@ import Foundation
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
     NSApplication.shared.setActivationPolicy(.prohibited)
+    try testMapState()
+    try testMapBridge(in: root)
     try testSlowVolumeRefresh()
     try testListPaging(in: root)
     try testLiveList(in: root)
     try testFileList(in: root)
     if CommandLine.arguments.contains("--list-only") {
       print(
-        "Passed slow volumes, list paging, live ordering, directory removal and AppKit list interactions"
+        "Passed map state, layout scheme and diagnostics, slow volumes, list paging, live ordering, directory removal and AppKit list interactions"
       )
       return
     }

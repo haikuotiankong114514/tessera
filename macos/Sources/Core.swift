@@ -28,7 +28,7 @@ final class CoreHandle: @unchecked Sendable {
     ts_release(pointer)
   }
 }
-struct ScanStatus: Decodable {
+struct ScanStatus: Codable {
   var files: UInt64 = 0, dirs: UInt64 = 0, scanned: UInt64 = 0, logical: UInt64 = 0
   var errors: UInt64 = 0, nodes: UInt64 = 0, treeBytes: UInt64 = 0, elapsedMs: UInt64 = 0
   var done = false
@@ -235,6 +235,7 @@ enum FinderAccess {
   let worker = DispatchQueue(
     label: "io.github.haikuotiankong114514.tessera.core", qos: .userInitiated)
   var render: (() -> Void)?
+  var exportDiagnostics: (() -> Void)?
   var webReady = false
   var monitor: ChangeMonitor?
   var timer: Timer?

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 @preconcurrency import WebKit
 
 struct Treemap: NSViewRepresentable {
@@ -20,6 +21,7 @@ struct Treemap: NSViewRepresentable {
     web.allowsBackForwardNavigationGestures = false
     coordinator.web = web
     store.render = { [weak coordinator] in coordinator?.update() }
+    store.exportDiagnostics = { [weak coordinator] in coordinator?.chooseExport() }
     web.load(URLRequest(url: URL(string: "tessera://app/macos.html")!))
     return web
   }
@@ -28,6 +30,7 @@ struct Treemap: NSViewRepresentable {
     web.configuration.userContentController.removeScriptMessageHandler(forName: "tessera")
     coordinator.tasks = [:]
     coordinator.store.render = nil
+    coordinator.store.exportDiagnostics = nil
     coordinator.store.webReady = false
   }
 
@@ -38,8 +41,14 @@ struct Treemap: NSViewRepresentable {
     let store: Store
     weak var web: WKWebView?
     var tasks = [ObjectIdentifier: WKURLSchemeTask]()
-    var lastProps: Data?
+    var lastProps: MapState?
     var diagnosticGeneration: UInt32?
+    var diagnostics = LayoutDiagnostics()
+    private let diagnosticsFile: URL? = {
+      let args = CommandLine.arguments
+      guard let i = args.firstIndex(of: "--diagnostics"), args.count > i + 1 else { return nil }
+      return URL(fileURLWithPath: args[i + 1])
+    }()
     init(_ store: Store) { self.store = store }
     func update() {
       guard store.webReady, let web else { return }
@@ -48,54 +57,85 @@ struct Treemap: NSViewRepresentable {
       let hex = String(
         format: "#%02x%02x%02x", Int(accent.redComponent * 255), Int(accent.greenComponent * 255),
         Int(accent.blueComponent * 255))
-      var props: [String: Any] = [
-        "generation": store.generation, "view": store.view, "logical": store.logical,
-        "scanning": store.isScanning, "ready": store.handle != nil,
-        "rev": store.scanFrames &+ store.status.rev,
-        "scheme": dark ? "dark" : "light", "accent": hex, "selection": store.selection.sorted(),
-        "reduced": NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-        "lang": Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh-CN" : "en",
-        "active": store.active && !(web.window?.isMiniaturized ?? false),
-        "showStats": store.showRenderStatus,
-      ]
-      if let filter = store.categoryFilter { props["filter"] = filter }
-      let signature = try? JSONSerialization.data(withJSONObject: props, options: .sortedKeys)
-      if signature != lastProps {
-        lastProps = signature
+      let next = MapState(
+        generation: store.generation, view: store.view, logical: store.logical,
+        scanning: store.isScanning, ready: store.handle != nil,
+        rev: store.scanFrames &+ store.status.rev,
+        scheme: dark ? "dark" : "light", accent: hex, selection: store.selection,
+        reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+        lang: Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh-CN" : "en",
+        active: store.active && !(web.window?.isMiniaturized ?? false),
+        showStats: store.showRenderStatus, filter: store.categoryFilter)
+      if next != lastProps {
+        if lastProps?.generation != next.generation ||
+          (diagnosticsFile == nil && lastProps?.showStats == true && !next.showStats)
+        {
+          diagnostics.reset()
+        }
+        lastProps = next
+        var props = next.payload
+        if diagnosticsFile != nil { props["traceLayouts"] = true }
         web.callAsyncJavaScript(
           "window.tessera?.update(state)", arguments: ["state": props], in: nil, in: .page
-        ) { result in
+        ) { [weak self] result in
           if case .failure(let error) = result {
+            if self?.lastProps == next { self?.lastProps = nil }
             NSLog("Tessera render: %@", error.localizedDescription)
           }
         }
       }
-      if store.status.done, diagnosticGeneration != store.generation,
-        let i = CommandLine.arguments.firstIndex(of: "--diagnostics"),
-        CommandLine.arguments.count > i + 1
-      {
+      if store.status.done, diagnosticGeneration != store.generation, let url = diagnosticsFile {
         diagnosticGeneration = store.generation
         let generation = store.generation
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
           guard let self, self.store.generation == generation else { return }
-          web.callAsyncJavaScript(
-            "return window.tessera.measure()", arguments: [:], in: nil, in: .page
-          ) { result in
-            guard case .success(let metrics) = result, let core = self.store.handle,
-              let scan = try? JSONSerialization.jsonObject(with: unpack(ts_status(core.pointer)))
-            else { return }
-            let result: [String: Any] = [
-              "renderer": metrics,
-              "scan": scan, "host": "native",
-              "generation": generation,
-            ]
-            if let data = try? JSONSerialization.data(
-              withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
-            {
-              try? data.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
-            }
+          self.export(to: url, interactive: false)
+        }
+      }
+    }
+
+    func chooseExport() {
+      guard store.showRenderStatus, let window = web?.window else { return }
+      let save = NSSavePanel()
+      save.allowedContentTypes = [.json]
+      save.nameFieldStringValue = "Tessera-Rendering.json"
+      let session = diagnostics.session
+      save.beginSheetModal(for: window) { [weak self] result in
+        guard let self, result == .OK, let url = save.url else { return }
+        guard self.diagnostics.session == session, self.store.showRenderStatus else {
+          self.store.notice = tr("Diagnostics changed. Please export again.", "诊断会话已变更，请重新导出。")
+          return
+        }
+        self.export(to: url, interactive: true)
+      }
+    }
+
+    private func export(to url: URL, interactive: Bool) {
+      guard store.webReady, let web else { return }
+      let session = diagnostics.session
+      let generation = store.generation
+      web.callAsyncJavaScript(
+        "return window.tessera.measure()", arguments: [:], in: nil, in: .page
+      ) { [weak self] result in
+        guard let self else { return }
+        guard self.store.generation == generation, self.diagnostics.session == session,
+          case .success(let value) = result, let renderer = value as? [String: Any]
+        else {
+          self.store.notice = tr("Rendering metrics unavailable.", "暂时无法获取渲染数据。")
+          return
+        }
+        let trace = self.diagnostics
+        let scan = self.store.status
+        let write = DispatchWorkItem { [weak self] in
+          do {
+            let data = try trace.report(
+              generation: generation, scan: scan, renderer: renderer, interactive: interactive)
+            try data.write(to: url, options: .atomic)
+          } catch {
+            DispatchQueue.main.async { self?.store.notice = error.localizedDescription }
           }
         }
+        DispatchQueue.global(qos: .utility).async(execute: write)
       }
     }
     func userContentController(
@@ -111,6 +151,12 @@ struct Treemap: NSViewRepresentable {
         return
       }
       guard (body["generation"] as? NSNumber)?.uint32Value == store.generation else { return }
+      if action == "select" || action == "navigate" || action == "context" {
+        guard store.active, store.handle != nil, store.webReady,
+          web?.window?.isMiniaturized != true,
+          MapState.matches(body, generation: store.generation, view: store.view, logical: store.logical)
+        else { return }
+      }
       switch action {
       case "render-status":
         if store.showRenderStatus, let stats = body["stats"], let data = try? JSONSerialization.data(withJSONObject: stats)
@@ -136,6 +182,9 @@ struct Treemap: NSViewRepresentable {
         "The map process restarted; the scan data was preserved.", "树图进程已重启，扫描数据已保留。")
     }
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+      serve(urlSchemeTask)
+    }
+    func serve(_ urlSchemeTask: WKURLSchemeTask) {
       let key = ObjectIdentifier(urlSchemeTask)
       tasks[key] = urlSchemeTask
       guard let url = urlSchemeTask.request.url, url.host == "app" else {
@@ -174,9 +223,17 @@ struct Treemap: NSViewRepresentable {
         }
         let logical = value("logical") == "true"
         let force = value("force") == "true"
+        let trace = store.showRenderStatus || diagnosticsFile != nil ? UInt64(value("trace")) : nil
+        let session = diagnostics.session
+        let queued = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         store.worker.async { [weak self] in
-          let data = unpack(ts_layout(core.pointer, view, width, height, logical, force))
+          let started = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+          let buffer = ts_layout(core.pointer, view, width, height, logical, force)
+          let returned = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+          let data = unpack(buffer)
+          let copied = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
           DispatchQueue.main.async {
+            let received = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
             guard let self, let urlSchemeTask = self.tasks[key] else { return }
             guard self.store.generation == generation else {
               self.finish(urlSchemeTask, key: key, data: nil, mime: "text/plain", code: 409)
@@ -185,6 +242,13 @@ struct Treemap: NSViewRepresentable {
             self.finish(
               urlSchemeTask, key: key, data: data, mime: "application/octet-stream",
               code: data.isEmpty ? 204 : 200)
+            if let trace {
+              self.diagnostics.record(
+                session: session, id: trace, generation: generation, view: view,
+                width: width, height: height, force: force, bytes: data.count, queued: queued,
+                started: started, returned: returned, copied: copied, received: received,
+                finished: DispatchTime.now().uptimeNanoseconds)
+            }
           }
         }
       } else {

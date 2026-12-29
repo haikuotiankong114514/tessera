@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Summarize one local Tessera --diagnostics JSON export without printing raw records."""
+
+import argparse
+import json
+import math
+import statistics
+from collections import Counter, defaultdict
+from pathlib import Path
+
+STAGES = ("queueMs", "rustMs", "copyMs", "mainMs", "finishMs")
+LIMIT = 2**53 - 1  # JavaScript safe integer range
+
+
+def number(x):
+    # Also reject booleans, NaN and infinities.
+    return type(x) in (int, float) and 0 <= x <= LIMIT
+
+
+def integer(x):
+    return type(x) is int and 0 <= x <= LIMIT
+
+
+def percentiles(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    if not n:
+        return {"n": 0}
+    return {"n": n, "p50": round(statistics.median(ordered), 4),
+            "p95": round(ordered[math.ceil(n * .95) - 1], 4)}
+
+
+def rows(obj, field):
+    data = obj.get(field)
+    return data if isinstance(data, list) else []
+
+
+def key(row):
+    if isinstance(row, dict) and integer(row.get("generation")) and integer(row.get("id")):
+        return row["generation"], row["id"]
+    return None
+
+
+def dimensions(row):
+    w, h = row.get("width"), row.get("height")
+    if number(w) and number(h) and w > 0 and h > 0:
+        return w, h
+    return None
+
+
+def metadata(row):
+    size = dimensions(row)
+    if size and integer(row.get("view")) and type(row.get("force")) is bool and integer(row.get("status")):
+        return row["view"], size, row["force"], row["status"]
+    return None
+
+
+def group_label(row, split):
+    label = f'{row["status"]} {row["outcome"]}'
+    if not split:
+        return label
+    value = "unknown"
+    if split == "force" and type(row.get("force")) is bool:
+        value = str(row["force"]).lower()
+    elif split == "view" and integer(row.get("view")):
+        value = str(row["view"])
+    elif split == "size" and dimensions(row):
+        value = f'{row["width"]}x{row["height"]}'
+    return f"{label} {split}={value}"
+
+
+def summarize(data, split=None):
+    renderer = data.get("renderer", data)
+    if not isinstance(renderer, dict):
+        raise ValueError
+    web = rows(renderer, "layoutTrace")
+    native = rows(data, "nativeLayoutTrace")
+    # Traces are bounded separately. Missing, repeated or conflicting IDs
+    # must never be joined by position, even if both arrays have equal length.
+    web_counts = Counter(map(key, web))
+    unique = {}
+    for row in native:
+        k = key(row)
+        if k is not None:
+            unique[k] = None if k in unique else row
+
+    outcomes, samples, pairs = Counter(), Counter(), Counter()
+    groups = defaultdict(lambda: defaultdict(list))
+    for row in web:
+        outcome = row.get("outcome") if isinstance(row, dict) else None
+        if outcome in ("stale", "error"):
+            outcomes[outcome] += 1
+            continue
+        if (outcome not in ("applied", "unchanged") or not integer(row.get("status"))
+                or row["status"] != (200 if outcome == "applied" else 204)):
+            outcomes["invalid"] += 1
+            continue
+        outcomes[outcome] += 1
+        group = group_label(row, split)
+        samples[group] += 1
+        values = groups[group]
+        fields = ("roundTripMs", "decodedMs", "applyMs", "nextFrameMs") if outcome == "applied" else ("roundTripMs",)
+        for field in fields:
+            if number(row.get(field)):
+                values[field].append(row[field])
+
+        k = key(row)
+        peer = unique.get(k)
+        if not peer or web_counts[k] != 1 or not metadata(row) or metadata(row) != metadata(peer):
+            continue
+        pairs[group] += 1
+        for field in STAGES:
+            if number(peer.get(field)):
+                values[field].append(peer[field])
+        if integer(peer.get("bytes")):
+            values["bytes"].append(peer["bytes"])
+        if number(row.get("roundTripMs")) and all(number(peer.get(f)) for f in STAGES):
+            # Subtract per request before aggregation. Clock precision can give negative residuals.
+            values["unattributedMs"].append(row["roundTripMs"] - sum(peer[f] for f in STAGES))
+
+    result = {
+        "rendererRows": len(web), "nativeRows": len(native), "matched": sum(pairs.values()),
+        "outcomes": dict(outcomes),
+        "groups": {label: {"rows": samples[label], "matched": pairs[label],
+                           **{name: percentiles(xs) for name, xs in values.items()}}
+                   for label, values in groups.items()},
+        "notes": [
+            "P50 is the median. P95 uses nearest rank and equals the maximum for n < 20.",
+            "Only unique generation/id pairs with matching metadata contribute native metrics.",
+            "unattributedMs is the signed round trip minus native stages, not a WebKit cost.",
+            "nextFrameMs runs from apply completion to the next callback. No presentation timing or FPS.",
+        ],
+    }
+    if not web:
+        result["legacyRoundTripMs"] = percentiles(x for x in rows(renderer, "roundTripMs") if number(x))
+        result["notes"].append("No renderer trace. Aggregate round trips cannot be paired or split by status.")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", type=Path)
+    parser.add_argument("--group-by", choices=("force", "view", "size"))
+    args = parser.parse_args()
+    try:
+        with args.file.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict):
+            raise ValueError
+        result = summarize(data, args.group_by)
+    except (OSError, ValueError, RecursionError):
+        parser.error("Cannot read a local diagnostics JSON object.")
+    print(json.dumps(result, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

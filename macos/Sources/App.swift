@@ -71,6 +71,9 @@ import UniformTypeIdentifiers
         }
         CommandGroup(replacing: .help) {
           Toggle(tr("Show Rendering Diagnostics", "显示渲染诊断"), isOn: $store.showRenderStatus)
+          Button(tr("Export Rendering Diagnostics…", "导出渲染诊断…")) {
+            store.exportDiagnostics?()
+          }.disabled(!store.showRenderStatus || store.root == nil || store.handle == nil)
           Button(tr("Scan and Cleanup Permissions…", "扫描与清理权限…")) { store.openAccessSetup() }
           Button(tr("Project on GitHub", "GitHub 项目")) {
             NSWorkspace.shared.open(

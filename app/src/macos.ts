@@ -9,7 +9,7 @@ import { decodeLayout, isNodeId, Kind } from './lib/backend/codec';
 import { groupName, setLang, t } from './lib/i18n.svelte';
 
 type State = { generation: number; view: number; logical: boolean; scanning: boolean; ready: boolean; rev: number;
-  scheme: 'light' | 'dark'; accent: string; selection: number[]; reduced: boolean; lang: string; active: boolean; showStats: boolean; filter?: number };
+  scheme: 'light' | 'dark'; accent: string; selection: number[]; reduced: boolean; lang: string; active: boolean; showStats: boolean; traceLayouts?: boolean; filter?: number };
 type HostWindow = Window & { webkit?: { messageHandlers: { tessera: { postMessage(value: unknown): void } } }; tessera?: unknown };
 const win = window as HostWindow;
 const canvas = document.querySelector<HTMLCanvasElement>('#map')!;
@@ -32,7 +32,23 @@ let layoutSerial = 0;
 let appliedSerial = -1;
 let lastSelected: number | null = null;
 const metrics = { requests: 0, layoutBytes: 0, decodedMs: [] as number[], roundTripMs: [] as number[], errors: [] as string[] };
-function post(action: string, extra: object = {}) { win.webkit?.messageHandlers.tessera.postMessage({ action, generation: state?.generation ?? 0, ...extra }); }
+type LayoutTrace = {
+  id: number; generation: number; view: number; width: number; height: number; force: boolean;
+  status: number; outcome: 'applied' | 'unchanged' | 'stale' | 'error';
+  roundTripMs: number; decodedMs: number; applyMs: number; nextFrameMs?: number;
+};
+const layoutTrace: LayoutTrace[] = [];
+let traceId = 0;
+let traceSession = 0;
+function tracing(s: State) { return s.showStats || !!s.traceLayouts; }
+function post(action: string, extra: object = {}) {
+  if (!disposed) win.webkit?.messageHandlers.tessera.postMessage({
+    action, generation: state?.generation ?? 0, ...(state && { view: state.view, logical: state.logical }), ...extra,
+  });
+}
+function interactive() {
+  return !disposed && state?.ready && state.active && appliedSerial === layoutSerial;
+}
 function request(kind: MotionKind = 'update') { pending = kind; if (!inFlight) void pump(); }
 // A finished scan can return 204 when its last layout is still empty.
 function updateMessage() {
@@ -47,39 +63,92 @@ function updateMessage() {
 
 async function pump() {
   if (inFlight || !state || !pending || disposed || !state.active || !state.ready || !engine.W || !engine.H) return;
-  const kind = pending; pending = null; inFlight = true;
-  const capture = state; const serial = layoutSerial;
+  const kind = pending;
+  pending = null;
+  inFlight = true;
+  const capture = state;
+  const session = traceSession;
+  const serial = layoutSerial;
+  const force = appliedSerial !== serial;
+  const started = performance.now();
+  const trace: LayoutTrace | null = tracing(capture) ? {
+    id: ++traceId, generation: capture.generation, view: capture.view,
+    width: engine.W, height: engine.H, force, status: 0, outcome: 'error',
+    roundTripMs: 0, decodedMs: 0, applyMs: 0,
+  } : null;
+  // Serial covers generation, directory, size mode, viewport and disposal.
+  const stale = () => serial !== layoutSerial;
   try {
-    const started = performance.now();
-    const query = new URLSearchParams({ generation: String(capture.generation), view: String(capture.view), width: String(engine.W), height: String(engine.H), logical: String(capture.logical), force: String(appliedSerial !== serial) });
+    const query = new URLSearchParams({
+      generation: String(capture.generation), view: String(capture.view),
+      width: String(engine.W), height: String(engine.H),
+      logical: String(capture.logical), force: String(force),
+    });
+    if (trace) query.set('trace', String(trace.id));
     const response = await fetch(`tessera://app/layout?${query}`);
-    if(response.status===204)return;
+    if (trace) trace.status = response.status;
+    if (stale()) return;
+    if (response.status === 204) {
+      if (trace) trace.outcome = 'unchanged';
+      return;
+    }
     if (!response.ok) throw new Error(`layout ${response.status}`);
     const bytes = await response.arrayBuffer();
-    if (serial !== layoutSerial || state.generation !== capture.generation || state.view !== capture.view || state.logical !== capture.logical) return;
-    const t = performance.now(); const layout = decodeLayout(bytes);
-    metrics.requests++; metrics.layoutBytes += bytes.byteLength;
-    metrics.decodedMs.push(performance.now() - t); metrics.roundTripMs.push(t - started);
-    if (metrics.decodedMs.length > 1000) { metrics.decodedMs.shift(); metrics.roundTripMs.shift(); }
+    if (stale()) return;
+    const received = performance.now();
+    const layout = decodeLayout(bytes);
+    const decoded = performance.now();
     engine.apply(layout, kind);
+    if (trace) {
+      trace.roundTripMs = received - started;
+      trace.decodedMs = decoded - received;
+      const applied = performance.now();
+      trace.applyMs = applied - decoded;
+      // A callback opportunity, not a compositor presentation timestamp.
+      requestAnimationFrame(() => {
+        if (!stale() && session === traceSession) trace.nextFrameMs = performance.now() - applied;
+      });
+      trace.outcome = 'applied';
+    }
+    // Keep historical metrics scoped to accepted 200 responses.
+    metrics.requests++;
+    metrics.layoutBytes += bytes.byteLength;
+    metrics.decodedMs.push(decoded - received);
+    metrics.roundTripMs.push(received - started);
+    if (metrics.decodedMs.length > 1000) { metrics.decodedMs.shift(); metrics.roundTripMs.shift(); }
     appliedSerial = serial;
     syncHover();
     updateMessage();
-  } catch (error) { if (serial !== layoutSerial || state.generation !== capture.generation) return; const text = String(error); metrics.errors.push(text); post('error', { message: text }); }
-  finally { inFlight = false; if (pending) void pump(); }
+  } catch (error) {
+    if (stale()) return;
+    const text = String(error);
+    if (metrics.errors.length >= 100) metrics.errors.shift();
+    metrics.errors.push(text);
+    post('error', { message: text });
+  } finally {
+    if (trace && !disposed && session === traceSession) {
+      if (stale()) trace.outcome = 'stale';
+      if (trace.outcome !== 'applied') trace.roundTripMs = performance.now() - started;
+      if (layoutTrace.length >= 120) layoutTrace.shift();
+      layoutTrace.push(trace);
+    }
+    inFlight = false;
+    if (pending) void pump();
+  }
 }
 function resize() {
+  if (disposed) return;
   if (engine.resize(innerWidth, innerHeight, devicePixelRatio)) {
     layoutSerial++;
+    clearHover();
     request('instant');
   }
 }
 const observer = new ResizeObserver(resize);
 observer.observe(document.documentElement);
 function watchScale() {
-  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => { resize(); watchScale(); }, { once: true });
+  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => { if (!disposed) { resize(); watchScale(); } }, { once: true });
 }
-watchScale(); resize();
 function select(ids: number[]) { host.sel = new Set(ids); engine.kick(); post('select', { ids }); }
 let hoverRequest: AbortController | null = null;
 let hoverTimer: number | undefined;
@@ -112,7 +181,7 @@ function clearHover() {
 }
 
 function syncHover() {
-  const hit = engine.mouse.in && appliedSerial === layoutSerial
+  const hit = engine.mouse.in && interactive()
     ? engine.hit(engine.mouse.x, engine.mouse.y) : null;
   const id = hit?.id ?? null;
   if (id === host.hoverId) {
@@ -149,33 +218,35 @@ function syncHover() {
 }
 
 canvas.addEventListener('pointermove', event => {
+  if (disposed) return;
   engine.mouse.x = event.offsetX;
   engine.mouse.y = event.offsetY;
   engine.mouse.in = true;
   syncHover();
 });
 canvas.addEventListener('pointerleave', () => {
+  if (disposed) return;
   engine.mouse.in = false;
   clearHover();
   engine.kick();
 });
 canvas.addEventListener('pointerdown', event=>{
-  if (event.button !== 0 || appliedSerial !== layoutSerial) return; canvas.focus(); const hit=engine.hit(event.offsetX,event.offsetY);
+  if (event.button !== 0 || !interactive()) return; canvas.focus(); const hit=engine.hit(event.offsetX,event.offsetY);
   if(!hit || !isNodeId(hit.id)) {select([]);return;}
   const ids=new Set(host.sel);
   if(event.shiftKey && lastSelected!==null){
-    const siblings=engine.drawList.filter(it=>it.r.parent===hit.r.parent && isNodeId(it.id));
+    const siblings=engine.drawList.filter(it=>!it.rm && it.r.parent===hit.r.parent && isNodeId(it.id));
     const a=siblings.findIndex(it=>it.id===lastSelected),b=siblings.findIndex(it=>it.id===hit.id);
     if(!event.metaKey)ids.clear();
     if(a>=0 && b>=0)for(const it of siblings.slice(Math.min(a,b),Math.max(a,b)+1))ids.add(it.id);else ids.add(hit.id);
   }else if(event.metaKey){if(ids.has(hit.id))ids.delete(hit.id);else ids.add(hit.id);}else {ids.clear();ids.add(hit.id);}
   lastSelected=hit.id;select([...ids]);
 });
-canvas.addEventListener('dblclick',e=>{if (appliedSerial !== layoutSerial) return; const hit=engine.hit(e.offsetX,e.offsetY);if(hit && hit.r.kind!==Kind.File)post('navigate',{id:hit.r.target});});
-canvas.addEventListener('contextmenu',e=>{e.preventDefault();if (appliedSerial !== layoutSerial) return; const hit=engine.hit(e.offsetX,e.offsetY);if(hit && isNodeId(hit.id) && !host.sel.has(hit.id))select([hit.id]);post('context');});
+canvas.addEventListener('dblclick',e=>{if (!interactive()) return; const hit=engine.hit(e.offsetX,e.offsetY);if(hit && hit.r.kind!==Kind.File)post('navigate',{id:hit.r.target});});
+canvas.addEventListener('contextmenu',e=>{e.preventDefault();if (!interactive()) return; const hit=engine.hit(e.offsetX,e.offsetY);if(hit && isNodeId(hit.id) && !host.sel.has(hit.id))select([hit.id]);post('context');});
 canvas.addEventListener('keydown',e=>{
-  if (e.metaKey || e.ctrlKey || e.altKey || appliedSerial !== layoutSerial) return;
-  if(e.key==='Enter'){ const id=[...host.sel][0];const it=engine.items.get(id);if(it && it.r.kind!==Kind.File){post('navigate',{id:it.r.target});e.preventDefault();} }
+  if (e.metaKey || e.ctrlKey || e.altKey || !interactive()) return;
+  if(e.key==='Enter'){ const id=[...host.sel][0];const it=engine.items.get(id);if(it && !it.rm && it.r.kind!==Kind.File){post('navigate',{id:it.r.target});e.preventDefault();} }
   else if(e.key.startsWith('Arrow')){
     const next = engine.neighbor([...host.sel].at(-1), e.key as 'ArrowLeft', r => isNodeId(r.id));
     if (next) select([next.id]); e.preventDefault();
@@ -192,10 +263,22 @@ function appearance() {
   engine.invalidate();
 }
 win.tessera={
-  update(next: State){const old=state;state=next;host.scanning=next.scanning && next.active;host.sel=new Set(next.selection);host.filter=next.filter ?? null;
+  update(next: State) {
+    if (disposed) return;
+    const old = state;
+    state = next;
+    if (old?.generation !== next.generation || (old && tracing(old) && !tracing(next))) {
+      traceSession++;
+      layoutTrace.length = 0;
+    }
+    if (!next.active || !next.ready) clearHover();
+    host.scanning = next.scanning && next.active;
+    host.sel = new Set(next.selection);
+    host.filter = next.filter ?? null;
     if (next.showStats && !old?.showStats) post('render-status', { stats: { ...engine.stats } });
     if (old?.lang !== next.lang) setLang(next.lang);
-    const changed=!old||old.generation!==next.generation||old.view!==next.view||old.logical!==next.logical;
+    const changed = !old || old.generation !== next.generation ||
+      old.view !== next.view || old.logical !== next.logical;
     if (changed) {
       layoutSerial++;
       clearHover();
@@ -205,13 +288,18 @@ win.tessera={
       engine.apply({ view: next.view, rev: next.rev, bytesPerPx: 0, search: 0, rects: [] }, 'instant');
     }
     if (changed || old?.scanning !== next.scanning || old?.lang !== next.lang) updateMessage();
-    if(!old || old.scheme!==next.scheme || old.accent!==next.accent || old.reduced!==next.reduced)appearance();
-    if(changed || !old || old.rev!==next.rev || old.scanning!==next.scanning || (!old.ready && next.ready) || (!old.active&&next.active))request(changed ? 'instant' : 'live');else engine.kick();
+    if (!old || old.scheme !== next.scheme || old.accent !== next.accent || old.reduced !== next.reduced) appearance();
+    if (changed || old.rev !== next.rev || old.scanning !== next.scanning ||
+        (!old.ready && next.ready) || (!old.active && next.active)) {
+      request(changed ? 'instant' : 'live');
+    } else engine.kick();
   },
-  measure(){return { ...metrics, stats: {...engine.stats}, webgl:engine.stats.gpu, width:innerWidth,height:innerHeight,dpr:devicePixelRatio,userAgent:navigator.userAgent };},
+  measure(){return { ...metrics, layoutTrace: layoutTrace.slice(), stats: {...engine.stats}, webgl:engine.stats.gpu, width:innerWidth,height:innerHeight,dpr:devicePixelRatio,userAgent:navigator.userAgent };},
   dispose(){disposed=true;layoutSerial++;clearHover();observer.disconnect();engine.destroy();},
 };
 engine.onStats = stats => {
   if (state?.showStats) post('render-status', { stats: { ...stats } });
 };
+watchScale();
+resize();
 post('ready');
