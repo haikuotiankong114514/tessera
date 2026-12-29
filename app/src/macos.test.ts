@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { encodeLayout, Kind, type Rect } from './lib/backend/codec';
+import { encodeLayout, groupId, Kind, NONE, Note, type Rect } from './lib/backend/codec';
 
 // Drive the same entry point as WKWebView, keeping the real codec, engine,
 // hit testing, selection and layout scheduling. No WebKit or GPU timing here.
 const initial = {
   generation: 1, view: 0, rev: 1, logical: false, ready: true, active: true,
+  level: undefined as number | undefined, inLevel: false,
   scanning: false, showStats: false, traceLayouts: false, reduced: true, selection: [] as number[],
   scheme: 'light', accent: '#0066ff', lang: 'en', filter: undefined as number | undefined,
 };
@@ -34,6 +35,8 @@ async function mount() {
   const ctx = {
     clearRect() {}, drawImage() {}, setTransform() {}, save() {}, restore() {}, beginPath() {},
     rect() {}, roundRect() {}, clip() {}, fill() {}, stroke() {},
+    font: '', measureText: vi.fn((text: string) => ({ width: text.length * 6 })),
+    fillText: vi.fn(),
   };
   const canvas = () => Object.assign(new EventTarget(), {
     width: 0, height: 0, style: {}, focus() {}, getContext: (type: string) => type === '2d' ? ctx : null,
@@ -45,7 +48,7 @@ async function mount() {
   const doc = Object.assign(new EventTarget(), { hidden: false, documentElement: { style: {} },
     createElement: canvas, querySelector: (selector: string) => nodes.get(selector) });
   vi.stubGlobal('document', doc);
-  vi.stubGlobal('Path2D', class { rect() {} roundRect() {} });
+  vi.stubGlobal('Path2D', class { rect() {} roundRect() {} addPath() {} });
   let frameID = 0;
   const frames = new Map<number, FrameRequestCallback>();
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
@@ -100,7 +103,7 @@ async function mount() {
     await vi.advanceTimersByTimeAsync(0);
   }
   const query = (index: number) => Object.fromEntries(calls[index].url.searchParams);
-  return { api, update, posts, calls, query, reply, resize, scale, disconnect, map, message, tip, input, draw, frames, doc };
+  return { api, update, posts, calls, query, reply, resize, scale, disconnect, map, message, tip, input, draw, frames, doc, ctx };
 }
 
 let web: Awaited<ReturnType<typeof mount>>;
@@ -190,10 +193,12 @@ describe('macOS layout bridge', () => {
     await reply(1, null, 204);
     expect(message.textContent).toBe('No files to display');
     update({ lang: 'zh-CN' });
+    expect(query(2).force).toBe('true');
+    await reply(2, layout([]));
     expect(message.textContent).toBe('这里没有可显示的文件');
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
     update({ rev: 2 });
-    await reply(2, layout([folder]));
+    await reply(3, layout([folder]));
     expect(message.textContent).toBe('');
     expect(api.measure().errors).toEqual([]);
     expect(api.measure().layoutTrace).toEqual([]);
@@ -656,5 +661,209 @@ describe('macOS map interaction', () => {
     expect(calls[1].signal?.aborted).toBe(true);
     await reply(1, 'late name');
     expect(tip.hidden).toBe(true);
+  });
+});
+
+describe('macOS measured folder bands', () => {
+  it('uses the active painter font, measures once per language and forces a new localized layout', async () => {
+    const { update, ctx, query, reply, draw } = web;
+    const { sizeFit, paintStyle } = await import('./lib/treemap/paint');
+    update();
+    const fit = query(0).fit.split(',').map(Number);
+    expect(fit).toEqual([6, 6, 6, 30, 12, 12, 12, 12, 16, 45]);
+    expect(ctx.font).toBe('400 12px -apple-system, system-ui, sans-serif');
+    expect(paintStyle.folders).toBe('band');
+    await reply(0, layout([folder]));
+    draw(16);
+    expect(ctx.fillText.mock.calls.some(([text]) => text === 'folder')).toBe(true);
+    ctx.measureText.mockClear();
+    update({ rev: 2 });
+    expect(query(1).fit).toBe(query(0).fit);
+    expect(ctx.measureText).not.toHaveBeenCalled();
+    await reply(1, null, 204);
+    update({ lang: 'zh-CN' });
+    expect(query(2).force).toBe('true');
+    expect(query(2).fit.split(',').map(Number)[3]).toBe(12);
+    expect(ctx.measureText).toHaveBeenCalled();
+    ctx.measureText.mockClear();
+    sizeFit();
+    expect(ctx.measureText).toHaveBeenCalled(); // Shared default font has its own metrics.
+    expect(ctx.font).not.toBe('400 12px -apple-system, system-ui, sans-serif');
+  });
+
+  it.each([0, NaN, Infinity, -1, 513])('falls back to classic for invalid font widths (%s)', async width => {
+    const { paintStyle } = await import('./lib/treemap/paint');
+    web.ctx.measureText.mockReturnValue({ width });
+    web.update();
+    expect(web.query(0)).not.toHaveProperty('fit');
+    expect(paintStyle.folders).toBe('classic');
+  });
+
+  it('does not opt into bands if only one unit has zero width', () => {
+    web.ctx.measureText.mockImplementation(text => ({ width: text === 'MB' ? 0 : text.length * 6 }));
+    web.update();
+    expect(web.query(0)).not.toHaveProperty('fit');
+  });
+
+  it('recovers from a failed measurement when the language changes', async () => {
+    const { paintStyle } = await import('./lib/treemap/paint');
+    web.ctx.measureText.mockImplementationOnce(() => { throw new Error('no font'); });
+    web.update();
+    expect(web.query(0)).not.toHaveProperty('fit');
+    await web.reply(0, layout([]));
+    web.update({ lang: 'zh-CN' });
+    expect(web.query(1).fit.split(',')).toHaveLength(10);
+    expect(paintStyle.folders).toBe('band');
+    expect(web.api.measure().errors).toEqual([]);
+  });
+});
+
+function group(view = 0): Rect {
+  return { ...tile(groupId(view), 100, ''), kind: Kind.Group, target: view, parent: NONE,
+    count: 8, note: Note.Files | Note.NotToScale };
+}
+
+describe('macOS smaller-item levels', () => {
+  it('posts only current top-level nodes, masks notes and clears selection once on left click', async () => {
+    const { update, reply, input, posts, query } = web;
+    update({ selection: [1], reduced: false });
+    expect(query(0).level).toBe('0');
+    const items = [tile(1, 0), group(), folder, { ...tile(4, 300), parent: 3, depth: 2 }];
+    await reply(0, layout([...items, tile(5, 400)]));
+    update({ rev: 2 });
+    await reply(1, layout(items)); // ID 5 is still fading out.
+    input('pointerdown', 150, { button: 2 });
+    input('pointerdown', 150, { ctrlKey: true });
+    input('contextmenu', 150);
+    input('pointerdown', 150);
+    input('pointerdown', 150);
+    input('dblclick', 150);
+    input('dblclick', 150);
+    const payload = { level: 0, view: 0, ids: [1, 3], count: 8, holds: Note.Files };
+    expect(posts.slice(1)).toMatchObject([
+      { action: 'level-context', ...payload }, { action: 'select', ids: [] }, { action: 'open-level', ...payload },
+    ]);
+    await vi.advanceTimersByTimeAsync(501);
+    input('dblclick', 150);
+    expect(posts).toHaveLength(5); // Native may have rejected the first action.
+  });
+
+  it('accepts a lone group and reports the combined child count and kinds inside the level', async () => {
+    const { update, reply, input, posts, query } = web;
+    update({ view: 7 });
+    await reply(0, layout([group(7)], 7));
+    input('dblclick', 150);
+    expect(posts.at(-1)).toMatchObject({ action: 'open-level', ids: [], count: 8, holds: Note.Files });
+    update({ level: 1, inLevel: true });
+    expect(query(1)).toMatchObject({ view: '7', level: '1', force: 'true' });
+    input('dblclick', 150);
+    input('keydown', 0, { key: 'Backspace' });
+    expect(posts).toHaveLength(2);
+    await reply(1, layout([tile(1, 0), group(7), folder, { ...tile(4, 300), parent: 3, depth: 2 }], 7));
+    expect(posts.at(-1)).toMatchObject({ action: 'level-info', level: 1, view: 7,
+      count: 10, holds: Note.Files | Note.Folders });
+    for (const extra of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { shiftKey: true }, { repeat: true }])
+      input('keydown', 0, { key: 'Backspace', ...extra });
+    expect(posts).toHaveLength(3);
+    expect(input('keydown', 0, { key: 'Backspace' }).defaultPrevented).toBe(true);
+    expect(posts.at(-1)).toMatchObject({ action: 'level-up', level: 1 });
+    update({ level: 2, inLevel: false });
+    await reply(2, layout([group(7)], 7));
+    expect(input('keydown', 0, { key: 'Backspace' }).defaultPrevented).toBe(false);
+    expect(posts).toHaveLength(4);
+  });
+
+  it('uses a folder action for nested groups without targeting a previous selection', async () => {
+    const { update, reply, input, posts } = web;
+    update({ selection: [1] });
+    await reply(0, layout([tile(1, 0), { ...group(3), depth: 2, parent: 3 }]));
+    input('contextmenu', 150);
+    input('dblclick', 150);
+    expect(posts.slice(1)).toMatchObject([{ action: 'folder-context', id: 3 }, { action: 'navigate', id: 3 }]);
+  });
+
+  it('ignores stale layouts, delayed names and range anchors from an earlier level', async () => {
+    const { update, reply, input, posts, calls, query, tip } = web;
+    update({ level: 3, inLevel: true });
+    await reply(0, layout([tile(1, 0, ''), group()]));
+    input('pointerdown', 50);
+    input('pointermove', 50);
+    await vi.advanceTimersByTimeAsync(60);
+    update({ rev: 2, selection: [1] });
+    update({ level: 4, selection: [] });
+    expect(calls[1].signal?.aborted).toBe(true);
+    await reply(1, 'late name');
+    await reply(2, layout([]));
+    expect(query(3)).toMatchObject({ level: '4', force: 'true' });
+    expect(tip.hidden).toBe(true);
+    input('contextmenu', 150);
+    expect(posts).toHaveLength(3);
+    await reply(3, layout([tile(1, 0), tile(2, 100), folder]));
+    expect(posts.at(-1)).toMatchObject({ action: 'level-info', level: 4, count: 3, holds: 6 });
+    input('pointerdown', 250, { shiftKey: true });
+    expect(posts.at(-1)).toMatchObject({ action: 'select', level: 4, ids: [3] });
+  });
+
+  it('never pops a level on missing geometry or a fallback layout for a deleted directory', async () => {
+    const { update, reply, input, posts, query, api } = web;
+    update({ view: 9, level: 1, inLevel: true, traceLayouts: true });
+    await reply(0, layout([folder], 0));
+    expect(api.measure().layoutTrace[0].outcome).toBe('stale');
+    input('dblclick', 250);
+    update({ rev: 2 });
+    expect(query(1).force).toBe('true');
+    await reply(1, null, 204);
+    expect(posts).toHaveLength(1);
+  });
+
+  it('waits for a usable canvas and accepts 204 after a scan confirmed an empty level', async () => {
+    const { resize, update, reply, posts, query } = web;
+    resize(60, 100);
+    update({ level: 2, inLevel: true });
+    await reply(0, layout([]));
+    resize(100, 60);
+    await reply(1, layout([]));
+    update({ scanning: true });
+    await reply(2, null, 204);
+    resize(100, 100);
+    await reply(3, layout([]));
+    expect(posts).toHaveLength(1);
+    update({ scanning: false });
+    expect(query(4).force).toBe('false');
+    await reply(4, null, 204);
+    expect(posts.slice(1)).toMatchObject([{ action: 'level-info', level: 2, count: 0, holds: 0 }]);
+  });
+
+  it('defers empty level reports until the newest requested layout is applied', async () => {
+    const { update, reply, posts } = web;
+    update({ level: 8, inLevel: true });
+    update({ rev: 2 });
+    await reply(0, layout([]));
+    expect(posts).toHaveLength(1);
+    await reply(1, layout([folder]));
+    expect(posts.at(-1)).toMatchObject({ action: 'level-info', level: 8, count: 1, holds: Note.Folders });
+    update({ rev: 3 });
+    await reply(2, layout([]));
+    expect(posts.at(-1)).toMatchObject({ action: 'level-info', level: 8, count: 0, holds: 0 });
+  });
+
+  it('refreshes group names and scale warnings on live updates and delayed names', async () => {
+    const { update, reply, input, tip } = web;
+    update();
+    await reply(0, layout([group()]));
+    input('pointermove', 150);
+    expect(tip.textContent).toBe('8 small files · not to scale');
+    update({ rev: 2 });
+    const folders = { ...group(), count: 3, note: Note.Folders };
+    await reply(1, layout([folders]));
+    expect(tip.textContent).toBe('3 small folders');
+    update({ lang: 'zh-CN' });
+    await reply(2, layout([{ ...folders, note: Note.Folders | Note.NotToScale },
+      { ...tile(2, 0, ''), note: Note.NotToScale }]));
+    expect(tip.textContent).toBe('3 个小文件夹 · 未按比例');
+    input('pointermove', 50);
+    await vi.advanceTimersByTimeAsync(60);
+    await reply(3, '文件');
+    expect(tip.textContent).toBe('文件 · 未按比例');
   });
 });

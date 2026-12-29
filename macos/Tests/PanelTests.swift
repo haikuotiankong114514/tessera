@@ -114,6 +114,25 @@ struct PanelTestMap: NSViewRepresentable {
     precondition(host.frame.size == NSMakeSize(900, 560))
     precondition(map.frame.width >= 280 && files()!.bounds.width >= 210)
     precondition(split.arrangedSubviews.last!.bounds.width >= 210)
+    // Overflow the breadcrumb strip in a narrow window. Only the map's
+    // level changes; the directory table, page and map view must survive.
+    let openTable = files()!
+    let originalRows = store.entries
+    for row in originalRows.prefix(7) {
+      store.openMapLevel(ids: [row.id], count: 123456, holds: 6)
+    }
+    settle(0.1)
+    precondition(store.mapLayers.count == 7 && store.selection.isEmpty)
+    precondition(host.frame.size == NSMakeSize(900, 560) && map.frame.width >= 280)
+    precondition(files() === openTable && openTable.numberOfRows == 201 && surface() === map)
+    store.leaveMapLayers(to: 1)
+    store.goForward()
+    settle()
+    precondition(store.mapLayers.count == 2 && store.entries == originalRows)
+    store.navigate(store.view)
+    store.select(Array(selection))
+    settle()
+    precondition(!store.inMapLevel && files() === openTable && surface() === map)
     show(false, false)
     precondition(closeTo(map.frame.width, split.bounds.width))
     show(true, true)

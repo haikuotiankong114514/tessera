@@ -1,14 +1,15 @@
 /** Native-shell adapter. Rendering, animation, hit testing, batching, caches and
  * the binary codec are the upstream implementation, not a parallel renderer. */
 import { TreemapEngine, type EngineHost, type MotionKind } from './lib/treemap/engine';
-import { FluentPainter, paintStyle } from './lib/treemap/paint';
+import { FluentPainter, paintStyle, sizeFit } from './lib/treemap/paint';
 import { fluentMotion, fluentLayout } from './lib/treemap/motion';
 import { makeTheme } from './lib/theme';
 import { makeColoring } from './lib/coloring';
-import { decodeLayout, isNodeId, Kind } from './lib/backend/codec';
+import { decodeLayout, isNodeId, Kind, NONE, Note, type Rect } from './lib/backend/codec';
 import { groupName, setLang, t } from './lib/i18n.svelte';
 
 type State = { generation: number; view: number; logical: boolean; scanning: boolean; ready: boolean; rev: number;
+  level?: number; inLevel?: boolean;
   scheme: 'light' | 'dark'; accent: string; selection: number[]; reduced: boolean; lang: string; active: boolean; showStats: boolean; traceLayouts?: boolean; filter?: number };
 type HostWindow = Window & { webkit?: { messageHandlers: { tessera: { postMessage(value: unknown): void } } }; tessera?: unknown };
 const win = window as HostWindow;
@@ -22,9 +23,25 @@ const host: EngineHost & { sel: Set<number> } = {
   sel: new Set<number>(), hoverId: null, filter: null, coloring: makeColoring('type', initialTheme, []),
   hits: false, scanning: false, reduced: false, theme: initialTheme,
 };
-// The native bridge requests Rust's default layout, which uses the classic folder insets.
-paintStyle.folders = 'classic';
-const engine = new TreemapEngine(canvas, host, new FluentPainter('-apple-system, system-ui, sans-serif', 0), fluentMotion, fluentLayout.outer, gpu);
+const font = '-apple-system, system-ui, sans-serif';
+const engine = new TreemapEngine(canvas, host, new FluentPainter(font, 0), fluentMotion, fluentLayout.outer, gpu);
+let fit: string | undefined;
+
+// A fit opts both Rust and the painter into the band layout. Never render
+// bands using classic insets if WebKit cannot measure the active font.
+function measureFit() {
+  try {
+    const { digit, dot, space, units, inset, height } = sizeFit(font);
+    const values = [digit, dot, space, ...units, inset, height];
+    if (digit > 0 && height > 0 && units.length === 5 && units.every(x => x > 0)
+        && values.every(x => Number.isFinite(x) && x >= 0 && x <= 512)) {
+      return values.join(',');
+    }
+  } catch {
+    // The additional measurement canvas may be unavailable.
+  }
+  return undefined;
+}
 let inFlight = false;
 let pending: MotionKind | null = null;
 let disposed = false;
@@ -81,11 +98,60 @@ document.addEventListener('visibilitychange', observeFrames);
 
 function post(action: string, extra: object = {}) {
   if (!disposed) win.webkit?.messageHandlers.tessera.postMessage({
-    action, generation: state?.generation ?? 0, ...(state && { view: state.view, logical: state.logical }), ...extra,
+    action, generation: state?.generation ?? 0,
+    ...(state && { view: state.view, logical: state.logical, level: state.level ?? 0 }), ...extra,
   });
 }
 function interactive() {
   return !disposed && state?.ready && state.active && appliedSerial === layoutSerial;
+}
+const holdsMask = Note.Files | Note.Folders;
+let levelActionUntil = 0;
+
+// Native also validates the level token. Avoid posting twice from one gesture
+// while allowing retry if native rejects the request without changing tokens.
+function levelAction(action: 'open-level' | 'level-up', extra?: object) {
+  const now = performance.now();
+  if (now < levelActionUntil) return;
+  levelActionUntil = now + 500;
+  post(action, extra);
+}
+
+function openGroup(group: Rect, context: boolean) {
+  if (!state || !isNodeId(group.target) || !group.count) return;
+  if (group.target !== state.view) {
+    // Nested groups first enter the folder they belong to. A synthetic
+    // tile must never open a deletion menu for the previous selection.
+    post(context ? 'folder-context' : 'navigate', { id: group.target });
+    return;
+  }
+  if (group.depth !== 1 || group.parent !== NONE) return;
+  // Use this layout only. Removed tiles can outlive their layout while fading.
+  const ids = engine.drawList
+    .filter(it => !it.rm && it.r.depth === 1 && isNodeId(it.r.id))
+    .map(it => it.r.id);
+  const payload = { ids, count: group.count, holds: (group.note ?? 0) & holdsMask };
+  if (context) post('level-context', payload);
+  else levelAction('open-level', payload);
+}
+
+function reportLevel(rects: Rect[]) {
+  let count = 0, holds = 0;
+  for (const r of rects) {
+    if (r.depth !== 1) continue;
+    if (r.kind === Kind.Group) {
+      count += r.count;
+      holds |= (r.note ?? 0) & holdsMask;
+    } else {
+      count++;
+      if (r.kind === Kind.File) holds |= Note.Files;
+      else if (r.kind === Kind.Dir || r.kind === Kind.DirLeaf) holds |= Note.Folders;
+    }
+  }
+  // Small or transiently empty canvases must not pop a breadcrumb.
+  if (count || (!rects.length && engine.W > 60 && engine.H > 60 && !state?.scanning && !pending)) {
+    post('level-info', { count, holds });
+  }
 }
 let retriedSerial = -1;
 let retryTimer: number | undefined;
@@ -121,20 +187,25 @@ async function pump() {
     width: engine.W, height: engine.H, force, status: 0, outcome: 'error',
     roundTripMs: 0, decodedMs: 0, applyMs: 0,
   } : null;
-  // Serial covers generation, directory, size mode, viewport and disposal.
+  // Serial covers generation, directory, level, size mode, language, viewport and disposal.
   const stale = () => serial !== layoutSerial;
   try {
     const query = new URLSearchParams({
       generation: String(capture.generation), view: String(capture.view),
+      level: String(capture.level ?? 0),
       width: String(engine.W), height: String(engine.H),
       logical: String(capture.logical), force: String(force),
     });
+    if (fit) query.set('fit', fit);
     if (trace) query.set('trace', String(trace.id));
     const response = await fetch(`tessera://app/layout?${query}`);
     if (trace) trace.status = response.status;
     if (stale()) return;
     if (response.status === 204) {
       if (trace) trace.outcome = 'unchanged';
+      // A scan can finish with 204 after applying an empty 200 while
+      // scanning. Only trust geometry accepted for this same level and size.
+      if (!force && capture.inLevel && interactive() && !engine.stats.rects) reportLevel([]);
       return;
     }
     if (!response.ok) throw new Error(`layout ${response.status}`);
@@ -142,6 +213,14 @@ async function pump() {
     if (stale()) return;
     const received = performance.now();
     const layout = decodeLayout(bytes);
+    if (layout.view !== capture.view) {
+      // The current folder disappeared. Wait for native navigation before
+      // showing its ancestor, reporting counts or accepting further input.
+      if (trace) trace.outcome = 'stale';
+      appliedSerial = -1;
+      clearHover();
+      return;
+    }
     const decoded = performance.now();
     const observe = trace && session === traceSession && frameEpoch === frameSession && engine.onFrame;
     if (observe) markFrame('layout');
@@ -165,6 +244,7 @@ async function pump() {
     metrics.roundTripMs.push(received - started);
     if (metrics.decodedMs.length > 1000) { metrics.decodedMs.shift(); metrics.roundTripMs.shift(); }
     appliedSerial = serial;
+    if (capture.inLevel && interactive()) reportLevel(layout.rects);
     syncHover();
     updateMessage();
   } catch (error) {
@@ -240,6 +320,7 @@ function select(ids: Set<number>, anchor?: number) {
   post('select', { ids: [...ids] });
 }
 let hoverRequest: AbortController | null = null;
+let hoverRect: Rect | undefined;
 let hoverTimer: number | undefined;
 let tipWidth = 0;
 let tipHeight = 0;
@@ -265,6 +346,7 @@ function clearHover() {
   window.clearTimeout(hoverTimer);
   hoverRequest?.abort();
   hoverRequest = null;
+  hoverRect = undefined;
   host.hoverId = null;
   showTip('');
 }
@@ -273,7 +355,8 @@ function syncHover() {
   const hit = engine.mouse.in && interactive()
     ? engine.hit(engine.mouse.x, engine.mouse.y) : null;
   const id = hit?.id ?? null;
-  if (id === host.hoverId) {
+  if (id === host.hoverId && hit?.r.count === hoverRect?.count && hit?.r.note === hoverRect?.note
+      && hit?.r.name === hoverRect?.name && hit?.r.kind === hoverRect?.kind) {
     positionTip();
     return;
   }
@@ -283,10 +366,13 @@ function syncHover() {
   engine.kick();
   if (!hit || !state) return;
   const rect = hit.r;
-  if (rect.kind === Kind.Group) showTip(groupName(rect.count, rect.note));
+  hoverRect = rect;
+  const label = (name: string) => showTip(name && ((rect.note ?? 0) & Note.NotToScale)
+    ? `${name} · ${t('kind.notToScale')}` : name);
+  if (rect.kind === Kind.Group) label(groupName(rect.count, rect.note));
   else if (rect.kind === Kind.Free) showTip(t('free'));
   else if (rect.kind === Kind.Unscanned) showTip(t('unscanned'));
-  else if (rect.name) showTip(rect.name);
+  else if (rect.name) label(rect.name);
   else if (isNodeId(rect.id)) {
     const generation = state.generation;
     const request = new AbortController();
@@ -298,7 +384,7 @@ function syncHover() {
         if (!response.ok) return;
         const name = await response.text();
         if (!request.signal.aborted && state?.generation === generation && host.hoverId === rect.id) {
-          showTip(name);
+          label(name);
         }
       } catch {
         // Hover is best effort and aborted when the pointer moves to another tile.
@@ -325,6 +411,10 @@ canvas.addEventListener('pointerdown', event => {
   if (event.button !== 0 || !interactive()) return;
   canvas.focus();
   const hit = engine.hit(event.offsetX, event.offsetY);
+  if (hit?.r.kind === Kind.Group) {
+    if (!event.ctrlKey && host.sel.size) select(new Set()); // Control-click is a secondary click.
+    return;
+  }
   if (!hit || !isNodeId(hit.id)) {
     select(new Set());
     return;
@@ -345,18 +435,24 @@ canvas.addEventListener('pointerdown', event => {
 canvas.addEventListener('dblclick', event => {
   if (!interactive()) return;
   const hit = engine.hit(event.offsetX, event.offsetY);
-  if (hit && hit.r.kind !== Kind.File) post('navigate', { id: hit.r.target });
+  if (hit?.r.kind === Kind.Group) openGroup(hit.r, false);
+  else if (hit && (hit.r.kind === Kind.Dir || hit.r.kind === Kind.DirLeaf)) post('navigate', { id: hit.r.target });
 });
 canvas.addEventListener('contextmenu', event => {
   event.preventDefault();
   if (!interactive()) return;
   const hit = engine.hit(event.offsetX, event.offsetY);
-  if (hit && isNodeId(hit.id) && !host.sel.has(hit.id)) select(new Set([hit.id]));
+  if (hit?.r.kind === Kind.Group) return openGroup(hit.r, true);
+  if (!hit || !isNodeId(hit.id)) return;
+  if (!host.sel.has(hit.id)) select(new Set([hit.id]));
   post('context');
 });
 canvas.addEventListener('keydown', event => {
   if (event.metaKey || event.ctrlKey || event.altKey || !interactive()) return;
-  if (event.key === 'Enter') {
+  if (event.key === 'Backspace' && state?.inLevel && !event.shiftKey) {
+    event.preventDefault();
+    if (!event.repeat) levelAction('level-up');
+  } else if (event.key === 'Enter') {
     const [first] = host.sel;
     const it = first === undefined ? undefined : engine.items.get(first);
     if (it && !it.rm && it.r.kind !== Kind.File) {
@@ -392,7 +488,9 @@ win.tessera={
       trigger = continuing = null;
     }
     observeFrames();
-    const changed = !old || old.generation !== next.generation ||
+    const languageChanged = old?.lang !== next.lang;
+    const levelChanged = (old?.level ?? 0) !== (next.level ?? 0) || !!old?.inLevel !== !!next.inLevel;
+    const changed = !old || old.generation !== next.generation || levelChanged || languageChanged ||
       old.view !== next.view || old.logical !== next.logical;
     const selectionChanged = !old || !sameSelection(old.selection, next.selection);
     const filterChanged = old?.filter !== next.filter;
@@ -407,17 +505,22 @@ win.tessera={
     host.scanning = next.scanning && next.active;
     host.filter = next.filter ?? null;
     if (next.showStats && !old?.showStats) post('render-status', { stats: { ...engine.stats } });
-    if (old?.lang !== next.lang) setLang(next.lang);
+    if (languageChanged) {
+      setLang(next.lang);
+      fit = measureFit();
+      paintStyle.folders = fit ? 'band' : 'classic';
+    }
     if (changed) {
       layoutSerial++;
+      levelActionUntil = 0;
       clearHover();
       lastSelected = null;
     }
-    if (!old || old.generation !== next.generation) {
+    if (!old || old.generation !== next.generation || levelChanged) {
       engine.apply({ view: next.view, rev: next.rev, bytesPerPx: 0, search: 0, rects: [] }, 'instant');
     }
-    if (changed || old?.scanning !== next.scanning || old?.lang !== next.lang) updateMessage();
-    if (!old || old.scheme !== next.scheme || old.accent !== next.accent || old.reduced !== next.reduced) appearance();
+    if (changed || old?.scanning !== next.scanning) updateMessage();
+    if (!old || languageChanged || old.scheme !== next.scheme || old.accent !== next.accent || old.reduced !== next.reduced) appearance();
     const needsLayout = changed || old.rev !== next.rev || old.scanning !== next.scanning ||
       (!old.ready && next.ready) || (!old.active && next.active);
     if (needsLayout) request(changed ? 'instant' : 'live');

@@ -30,8 +30,10 @@ struct TouchBarAnchor: NSViewRepresentable {
     var lastProgressUpdate = Date.distantPast
     var progressLabel: NSTextField?
     func currentPhase() -> String {
-      store.root == nil
-        ? "pick" : store.isScanning ? "scan" : store.selection.isEmpty ? "browse" : "selection"
+      if store.root == nil { return "pick" }
+      if store.isScanning { return "scan" }
+      if store.selection.isEmpty { return "browse" }
+      return store.inMapLevel ? "mapSelection" : "selection"
     }
     let prefix = "io.github.haikuotiankong114514.tessera.macos."
     init(_ store: Store) {
@@ -56,6 +58,7 @@ struct TouchBarAnchor: NSViewRepresentable {
       case "pick": defaults = ["open", "scanDisk"]
       case "scan": defaults = ["progress", "stop"]
       case "selection": defaults = ["reveal", "trash", "undo", "size"]
+      case "mapSelection": defaults = ["back", "up", "reveal", "trash", "undo", "size"]
       default: defaults = ["back", "up", "size", "inspector", "undo"]
       }
       bar.customizationAllowedItemIdentifiers = [
@@ -128,8 +131,8 @@ struct TouchBarAnchor: NSViewRepresentable {
       }
       buttons["scanDisk"]?.isEnabled = !store.operation
       buttons["open"]?.isEnabled = !store.operation
-      buttons["back"]?.isEnabled = !store.history.isEmpty
-      buttons["up"]?.isEnabled = store.up != nil
+      buttons["back"]?.isEnabled = store.canGoBack
+      buttons["up"]?.isEnabled = store.canGoUp
       buttons["reveal"]?.isEnabled = store.selected != nil
       buttons["trash"]?.isEnabled = store.canDelete
       buttons["undo"]?.isEnabled = store.canUndo
@@ -143,7 +146,7 @@ struct TouchBarAnchor: NSViewRepresentable {
     @objc func scanDisk() { store.start(URL(fileURLWithPath: "/", isDirectory: true)) }
     @objc func openFolder() { store.choose() }
     @objc func back() { store.goBack() }
-    @objc func up() { if let up = store.up { store.navigate(up) } }
+    @objc func up() { store.goUp() }
     @objc func size() { store.setLogical(!store.logical) }
     @objc func inspector() { store.inspectorVisible.toggle() }
     @objc func reveal() { store.reveal() }

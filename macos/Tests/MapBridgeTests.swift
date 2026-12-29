@@ -26,6 +26,7 @@ private final class LayoutTask: NSObject, WKURLSchemeTask {
 
 extension NativeTests {
   @MainActor static func testMapBridge(in root: URL) throws {
+    try testMapLevelBridge(in: root)
     let dir = root.appendingPathComponent("layout")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -88,5 +89,96 @@ extension NativeTests {
     try wait { stale.done }
     assert(stale.code == 409 && stale.body.isEmpty)
     assert(coordinator.tasks.isEmpty && coordinator.diagnostics.samples.isEmpty)
+  }
+
+  @MainActor private static func testMapLevelBridge(in root: URL) throws {
+    let dir = root.appendingPathComponent("levels")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    for n in 0..<180 {
+      try Data(repeating: 42, count: n == 0 ? 524288 : 4096)
+        .write(to: dir.appendingPathComponent("tile-\(n).txt"))
+    }
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.start(dir)
+    try wait { store.status.done }
+    store.monitor?.stop()
+    store.webReady = true
+    let coordinator = Treemap.Coordinator(store)
+    let generation = store.generation
+    let fit = "7,4,3,29,16,19,18,17,16,42"
+    func send(_ token: UInt32, force: Bool = true, metrics: String? = nil) -> LayoutTask {
+      let task = LayoutTask(
+        "generation=\(generation)&view=0&logical=false&width=300&height=220"
+        + "&level=\(token)&force=\(force)&fit=\(metrics ?? fit)")
+      coordinator.serve(task)
+      return task
+    }
+    // Decode only direct children, exactly like the renderer on a double-click.
+    func tiles(_ task: LayoutTask) throws -> (ids: [UInt32], count: Int) {
+      try wait { task.done }
+      assert(task.code == 200 && task.body.prefix(4) == Data("TSRL".utf8))
+      let bytes = task.body
+      func u32(_ offset: Int) -> UInt32 {
+        UInt32(littleEndian: bytes.withUnsafeBytes {
+          $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+        })
+      }
+      let header = Int(UInt16(littleEndian: bytes.withUnsafeBytes {
+        $0.loadUnaligned(fromByteOffset: 6, as: UInt16.self)
+      }))
+      var ids = [UInt32](), count = 0
+      for i in 0..<Int(u32(8)) {
+        let base = header + i * Int(u32(12))
+        guard bytes[base + 46] == 1 else { continue }
+        if bytes[base + 47] == 3 { count = Int(u32(base + 12)) }
+        else { ids.append(u32(base)) }
+      }
+      return (ids, count)
+    }
+    func action(_ name: String, _ token: UInt32, ids: [UInt32] = [], count: Int = 0) {
+      coordinator.receive([
+        "generation": generation, "view": UInt32(0), "logical": false, "level": token,
+        "action": name, "ids": ids.map { NSNumber(value: $0) }, "count": count, "holds": 2,
+      ])
+    }
+    let rootToken = store.mapLevel
+    let malformed = send(rootToken, metrics: "1,2,nan")
+    assert(malformed.done && malformed.code == 409)
+    let first = try tiles(send(rootToken))
+    assert(first.count + first.ids.count == 180 && first.count > 1)
+    let late = send(rootToken)
+    action("open-level", rootToken, ids: first.ids, count: first.count)
+    let token = store.mapLevel
+    assert(token != rootToken && store.inMapLevel && store.mapHiddenIDs == first.ids.sorted())
+    try wait { late.done }
+    assert(late.code == 409 && late.body.isEmpty)
+    let stale = send(rootToken)
+    assert(stale.done && stale.code == 409)
+    action("open-level", rootToken, ids: first.ids, count: first.count)
+    action("select", rootToken, ids: first.ids)
+    assert(store.selection.isEmpty && store.mapLevel == token)
+    let second = try tiles(send(token))
+    assert(!second.ids.isEmpty && second.count > 1 && second.count + second.ids.count == first.count)
+    assert(Set(second.ids).isDisjoint(with: first.ids))
+    let repeated = send(token, force: false)
+    try wait { repeated.done }
+    assert(repeated.code == 204 && repeated.body.isEmpty)
+    action("open-level", token, ids: second.ids, count: second.count)
+    let nestedToken = store.mapLevel
+    let nested = try tiles(send(nestedToken))
+    assert(nestedToken != token && Set(nested.ids).isDisjoint(with: first.ids + second.ids))
+    assert(nested.count + nested.ids.count == second.count)
+    action("level-up", nestedToken)
+    let back = store.mapLevel
+    assert(back != token && store.inMapLevel && store.mapHiddenIDs == first.ids.sorted())
+    action("level-info", token, count: 0)
+    assert(store.inMapLevel && back == store.mapLevel)
+    let restored = try tiles(send(back))
+    assert(Set(restored.ids) == Set(second.ids) && restored.count == second.count)
+    action("level-info", back, count: 0)
+    assert(!store.inMapLevel && store.mapHiddenIDs.isEmpty && !store.canGoForward)
+    assert(coordinator.tasks.isEmpty)
   }
 }

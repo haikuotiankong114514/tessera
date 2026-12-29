@@ -65,7 +65,8 @@ struct Treemap: NSViewRepresentable {
         reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
         lang: Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh-CN" : "en",
         active: store.active && !(web.window?.isMiniaturized ?? false),
-        showStats: store.showRenderStatus, filter: store.categoryFilter)
+        showStats: store.showRenderStatus, filter: store.categoryFilter,
+        level: store.mapLevel, inLevel: store.inMapLevel)
       let lastProps = updates.last
       if var props = updates.message(for: next) {
         if lastProps?.generation != next.generation ||
@@ -147,8 +148,13 @@ struct Treemap: NSViewRepresentable {
       _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
     ) {
       guard message.frameInfo.isMainFrame, message.frameInfo.request.url?.scheme == "tessera",
-        let body = message.body as? [String: Any], let action = body["action"] as? String
+        let body = message.body as? [String: Any]
       else { return }
+      receive(body)
+    }
+
+    func receive(_ body: [String: Any]) {
+      guard let action = body["action"] as? String else { return }
       if action == "ready" {
         updates = MapUpdates()
         store.webReady = true
@@ -156,11 +162,16 @@ struct Treemap: NSViewRepresentable {
         return
       }
       guard (body["generation"] as? NSNumber)?.uint32Value == store.generation else { return }
-      if action == "select" || action == "navigate" || action == "context" {
+      switch action {
+      case "select", "navigate", "context", "open-level", "level-up", "level-info",
+        "level-context", "folder-context":
         guard store.active, store.handle != nil, store.webReady,
           web?.window?.isMiniaturized != true,
-          MapState.matches(body, generation: store.generation, view: store.view, logical: store.logical)
+          MapState.matches(
+            body, generation: store.generation, view: store.view, logical: store.logical,
+            level: store.mapLevel)
         else { return }
+      default: break
       }
       switch action {
       case "render-status":
@@ -176,7 +187,21 @@ struct Treemap: NSViewRepresentable {
           return
         }
         store.select(ids.map(\.uint32Value))
-      case "navigate": if let id = (body["id"] as? NSNumber)?.uint32Value { store.navigate(id) }
+      case "navigate": if let id = body["id"] as? UInt32, id < 0x8000_0000 { store.navigate(id) }
+      case "open-level":
+        guard let group = MapGroup(body, info: false) else {
+          store.notice = tr("This group could not be opened. Try refreshing the map.",
+                            "无法展开这一组，请尝试刷新树图。")
+          return
+        }
+        store.openMapLevel(ids: group.ids, count: group.count, holds: group.holds)
+      case "level-up":
+        if store.inMapLevel { store.mapLevelUp() }
+      case "level-info":
+        guard store.inMapLevel, let group = MapGroup(body, info: true) else { return }
+        store.updateMapLevel(count: group.count, holds: group.holds)
+      case "level-context", "folder-context":
+        showGroupMenu(body, folder: action == "folder-context")
       case "context": showContextMenu()
       case "error": store.notice = body["message"] as? String
       default: break
@@ -234,19 +259,40 @@ struct Treemap: NSViewRepresentable {
         }
         let logical = value("logical") == "true"
         let force = value("force") == "true"
+        let level = items.first { $0.name == "level" }
+        let fit = items.first { $0.name == "fit" }
+        let metrics = fit?.value.flatMap(mapSizeFit)
+        let token = store.mapLevel
+        let inLevel = store.inMapLevel
+        guard (level == nil ? token == 0 : UInt32(level?.value ?? "") == token),
+          fit == nil || metrics != nil,
+          !inLevel || (view == store.view && logical == store.logical)
+        else {
+          finish(urlSchemeTask, key: key, data: nil, mime: "text/plain", code: 409)
+          return
+        }
+        let hidden = store.mapHiddenIDs
         let trace = store.showRenderStatus || diagnosticsFile != nil ? UInt64(value("trace")) : nil
         let session = diagnostics.session
         let queued = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         store.worker.async { [weak self] in
           let started = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-          let buffer = ts_layout(core.pointer, view, width, height, logical, force)
+          let buffer = hidden.withUnsafeBufferPointer { ids in
+            (metrics ?? []).withUnsafeBufferPointer { fit in
+              ts_layout_map(
+                core.pointer, view, width, height, logical, force, ids.baseAddress, ids.count,
+                inLevel, fit.isEmpty ? nil : fit.baseAddress)
+            }
+          }
           let returned = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
           let data = unpack(buffer)
           let copied = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
           DispatchQueue.main.async {
             let received = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
             guard let self, let urlSchemeTask = self.tasks[key] else { return }
-            guard self.store.generation == generation else {
+            guard self.store.generation == generation, self.store.mapLevel == token,
+              !force || !data.isEmpty
+            else {
               self.finish(urlSchemeTask, key: key, data: nil, mime: "text/plain", code: 409)
               return
             }
@@ -297,6 +343,23 @@ struct Treemap: NSViewRepresentable {
     }
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
       tasks.removeValue(forKey: ObjectIdentifier(urlSchemeTask))
+    }
+    // A synthetic group is not a file. Never offer actions on an unrelated
+    // selection. Revalidate the original click after the tracking loop.
+    func showGroupMenu(_ body: [String: Any], folder: Bool) {
+      let menu = NSMenu()
+      let item = NSMenuItem(
+        title: folder ? tr("Open Folder", "进入文件夹") : tr("Zoom In", "展开小项目"),
+        action: #selector(openGroup(_:)), keyEquivalent: "")
+      var request = body
+      request["action"] = folder ? "navigate" : "open-level"
+      item.representedObject = request
+      item.target = self
+      menu.addItem(item)
+      menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+    @objc private func openGroup(_ item: NSMenuItem) {
+      if let request = item.representedObject as? [String: Any] { receive(request) }
     }
     func showContextMenu() {
       let menu = NSMenu()

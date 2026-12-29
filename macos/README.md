@@ -5,6 +5,26 @@ branch adds a native SwiftUI/AppKit shell and Touch Bar. The Rust tree, layout
 format, and WebGL/Canvas renderer are shared with upstream. The WebView hosts
 only the map; it receives visible rectangles, not the file tree.
 
+## Explore small items
+
+Double-click a group of small files or folders, or right-click it and choose
+**Zoom In**. When the group belongs to a nested folder, the first step opens
+that folder. Each subsequent level sets aside the items already drawn above
+it. Dashed edges and a tooltip mark tiles shown out of proportion to make them
+selectable. Folder tiles reserve space for the size label using the Mac font
+and current language. If font measurement fails, the map uses classic insets.
+
+Use Back, Up, a breadcrumb or Backspace with the map focused to leave a level.
+Forward reopens it within the same directory. The ellipsis shows earlier steps.
+Entering another directory, starting a scan or changing the size mode resets
+the levels. A live update that empties a level returns to its parent.
+
+The file list and file type totals still cover the whole directory. Moving
+between levels clears the selection. Closing the list preserves it and flags
+selected items set aside on earlier levels before cleanup. A group itself has
+no filesystem actions. Each trail can set aside up to 100,000 IDs. The normal
+directory list remains available at that limit.
+
 ## Build and test
 
 Requires macOS 14 or newer, Xcode command-line tools, a current stable Rust
@@ -27,11 +47,15 @@ For a focused check, run `macos/test.sh --list-only`. It builds the Rust
 bridge and exercises the native list in a hidden AppKit window, with synthetic
 files and injected volume results. Tests cover selection across live changes,
 paging, size modes, navigation, removal, and stale requests. It also runs
-the layout scheme handler with a real Rust scan and an in-process substitute
+two nested map levels, stale navigation events, and the layout scheme handler
+with a real Rust scan and an in-process substitute
 for the receiving WebKit task. The full command also runs `macos/test-panels.sh` and
 `python3 -B macos/Tests/test_layout_summary.py`. The panel suite checks resizing at
 900 × 560 and 1430 × 830, focus, page restoration and table release with a
-placeholder map. Neither test exercises Finder, Trash or display timing.
+placeholder map, including a seven-level trail at the narrower size. Neither
+test exercises Finder, Trash or display timing. The WebKit smoke test uses
+layout coordinates from a 420-file folder to double-click a group and return
+with Backspace.
 Run `npm run check && npm test` in `app` to test the renderer adapter with
 the production engine, binary codec and simulated browser events.
 

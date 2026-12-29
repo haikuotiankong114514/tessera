@@ -92,12 +92,12 @@ let measured: { key: string; fit: SizeFit } | null = null;
  * font the label is drawn in, so the layout's least folder fits what is painted. A closed
  * folder writes its size 8 px in from either side of its white area, one line SIZE_LINE tall.
  */
-export function sizeFit(): SizeFit {
+export function sizeFit(font = UI_FONT): SizeFit {
   const foot = paintStyle.foot + 1;
-  const key = `${fmtBytes(500)}|${foot}`;
+  const key = `${font}|${fmtBytes(500)}|${foot}`;
   if (measured?.key === key) return { ...measured.fit };
   const ctx = (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(1, 1) : document.createElement('canvas')).getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-  ctx.font = `400 12px ${UI_FONT}`;
+  ctx.font = `400 12px ${font}`;
   const w = (s: string) => ctx.measureText(s).width;
   const unit = (s: string) => w(s.slice(s.lastIndexOf(' ') + 1));
   const units = [500, 500 * KB, 500 * MB, 500 * GB, 5 * TB].map(b => unit(fmtBytes(b))) as SizeFit['units'];

@@ -43,11 +43,11 @@ import UniformTypeIdentifiers
         }
         CommandMenu(tr("Navigate", "前往")) {
           Button(tr("Back", "返回")) { store.goBack() }.keyboardShortcut("[").disabled(
-            store.history.isEmpty)
+            !store.canGoBack)
           Button(tr("Forward", "前进")) { store.goForward() }.keyboardShortcut("]").disabled(
-            store.forward.isEmpty)
-          Button(tr("Up One Level", "上一级")) { if let up = store.up { store.navigate(up) } }
-            .keyboardShortcut(.upArrow).disabled(store.up == nil)
+            !store.canGoForward)
+          Button(tr("Up One Level", "上一级")) { store.goUp() }
+            .keyboardShortcut(.upArrow).disabled(!store.canGoUp)
           Divider()
           Button(tr("Show in Finder", "在 Finder 中显示")) { store.reveal() }.keyboardShortcut(
             "r", modifiers: [.command, .shift]
@@ -109,6 +109,67 @@ import UniformTypeIdentifiers
   }
   func applicationWillTerminate(_ notification: Notification) { store?.close() }
 }
+// Capture the path used to build a menu. Live updates can change the
+// directory or the open group while its entries are still on screen.
+@MainActor private struct MapBreadcrumbs: View {
+  let store: Store
+  let folders: [Nav.Crumb]
+  let layers: [Store.MapLayer]
+  let generation: UInt32
+  let view: UInt32
+  let token: UInt32
+  let rootName: String
+
+  init(_ store: Store) {
+    self.store = store
+    folders = store.crumbs
+    layers = store.mapLayers
+    generation = store.generation
+    view = store.view
+    token = store.mapLevel
+    let name = store.root?.lastPathComponent ?? ""
+    rootName = name.isEmpty ? "/" : name
+  }
+
+  private func step(_ index: Int) -> some View {
+    let folder = index < folders.count ? folders[index] : nil
+    let depth = index - folders.count + 1
+    let name = folder.map { $0.id == 0 ? rootName : $0.name } ?? layers[depth - 1].title
+    return Button {
+      guard store.generation == generation, store.view == view, store.mapLevel == token else { return }
+      if let folder { store.navigate(folder.id) }
+      else { store.leaveMapLayers(to: depth) }
+    } label: {
+      if folder == nil {
+        Label(name, systemImage: "square.grid.2x2")
+      } else {
+        Text(name)
+      }
+    }.lineLimit(1).help(name)
+  }
+
+  var body: some View {
+    let count = folders.count + layers.count
+    let start = max(0, count - 3)
+    HStack(spacing: 6) {
+      if start > 0 {
+        Menu {
+          ForEach((0..<start).reversed(), id: \.self) { step($0) }
+        } label: {
+          Image(systemName: "ellipsis")
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+          .accessibilityLabel(tr("Earlier folders and levels", "上级文件夹和树图层级"))
+      }
+      ForEach(start..<count, id: \.self) { i in
+        if i > 0 {
+          Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+        }
+        step(i).buttonStyle(.plain).layoutPriority(i == count - 1 ? 1 : 0)
+      }
+    }
+  }
+}
+
 struct Content: View {
   @ObservedObject var store: Store
   var body: some View {
@@ -185,16 +246,7 @@ struct Content: View {
           }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
           HStack(spacing: 6) {
-            ForEach(Array(store.crumbs.enumerated()), id: \.offset) { index, crumb in
-              if index > 0 {
-                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-              }
-              Button(
-                crumb.id == 0
-                  ? (store.root?.lastPathComponent.isEmpty == false
-                    ? store.root!.lastPathComponent : "/") : crumb.name
-              ) { store.navigate(crumb.id) }.buttonStyle(.plain).lineLimit(1)
-            }
+            MapBreadcrumbs(store)
             Spacer()
             if store.listVisible {
               HStack(spacing: 8) {
@@ -215,6 +267,9 @@ struct Content: View {
                   }
                 }
               }.font(.caption).monospacedDigit().lineLimit(1).layoutPriority(1)
+            } else if store.selectionSnapshot.hiddenOnMap > 0 {
+              Text(store.selectionSnapshot.summary)
+                .font(.caption).monospacedDigit().lineLimit(1).layoutPriority(1)
             }
           }.font(.callout).padding(.horizontal, 14).padding(.vertical, 9)
           Divider()
@@ -282,12 +337,17 @@ struct Content: View {
           store.goBack()
         } label: {
           Image(systemName: "chevron.left")
-        }.help(tr("Back", "返回")).disabled(store.history.isEmpty)
+        }.help(tr("Back", "返回")).disabled(!store.canGoBack)
         Button {
-          if let up = store.up { store.navigate(up) }
+          store.goForward()
+        } label: {
+          Image(systemName: "chevron.right")
+        }.help(tr("Forward", "前进")).disabled(!store.canGoForward)
+        Button {
+          store.goUp()
         } label: {
           Image(systemName: "arrow.up")
-        }.help(tr("Up One Level", "上一级")).disabled(store.up == nil)
+        }.help(tr("Up One Level", "上一级")).disabled(!store.canGoUp)
       }
       ToolbarItemGroup {
         Button {

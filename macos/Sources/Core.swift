@@ -237,13 +237,17 @@ enum FinderAccess {
   @Published var view: UInt32 = 0
   @Published var logical = false
   @Published var selection = Set<UInt32>() {
-    didSet { updateLoadedSelectionCount() }
+    didSet {
+      updateLoadedSelectionCount()
+      updateMapSelectionCount()
+    }
   }
   @Published var selected: Entry?
   @Published var entries = [ListEntry]() {
     didSet { updateLoadedSelectionCount() }
   }
   private var loadedSelectionCount = 0
+  private var mapSelectionHiddenCount = 0
   private let selectionRead = LatestRead()
   private var selectionPending = false
   var selectionRequest: UInt64 { selectionRead.sequence }
@@ -285,6 +289,30 @@ enum FinderAccess {
   var dirtyWork: DispatchWorkItem?
   var history: [UInt32] = []
   var forward: [UInt32] = []
+  // A level changes the treemap only. Keep one sorted array for the current
+  // layout and only the newly hidden IDs at each step of the trail.
+  struct MapLayer {
+    fileprivate let added: [UInt32]
+    fileprivate var count: Int
+    fileprivate var holds: Int
+
+    var title: String {
+      let n = count.formatted()
+      switch holds {
+      case 2: return tr(count == 1 ? "1 small file" : "\(n) small files", "\(n) 个小文件")
+      case 4: return tr(count == 1 ? "1 small folder" : "\(n) small folders", "\(n) 个小文件夹")
+      default: return tr(count == 1 ? "1 small item" : "\(n) small items", "\(n) 个小项目")
+      }
+    }
+  }
+  @Published private(set) var mapLevel: UInt32 = 0
+  private(set) var mapLayers = [MapLayer]()
+  private var mapForward = [MapLayer]()
+  private(set) var mapHiddenIDs = [UInt32]()
+  var inMapLevel: Bool { !mapLayers.isEmpty }
+  var canGoBack: Bool { inMapLevel || !history.isEmpty }
+  var canGoForward: Bool { !mapForward.isEmpty || !forward.isEmpty }
+  var canGoUp: Bool { inMapLevel || up != nil }
   var undoBatches = [[(original: URL, trash: URL, identity: FileIdentity)]]()
   var lastProgress: UInt64 = 0
   var scanFrames: UInt32 = 0
@@ -755,6 +783,7 @@ enum FinderAccess {
     NotificationCenter.default.post(name: .tesseraState, object: self)
   }
   func setLogical(_ value: Bool) {
+    if value != logical { resetMapLevels() }
     logical = value
     changed()
     loadList(reset: true)
@@ -766,9 +795,97 @@ enum FinderAccess {
   private let navigationRead = LatestRead()
   private var pendingSteps = 0
 
-  func navigate(_ id: UInt32) { resolveNavigation([id], steps: 0) }
-  func goBack() { travel(-1) }
-  func goForward() { travel(1) }
+  func openMapLevel(ids: [UInt32], count: Int, holds: Int) {
+    guard handle != nil, count > 0, [0, 2, 4, 6].contains(holds) else { return }
+    guard ids.count <= 401 else {
+      notice = tr("Too many tiles to open this level.", "当前图块过多，无法打开这一层。")
+      return
+    }
+    guard ids.allSatisfy({ $0 > 0 && $0 < 0x8000_0000 && $0 != view }) else { return }
+    let added = Set(ids).subtracting(mapHiddenIDs)
+    guard !inMapLevel || !added.isEmpty else { return }
+    guard mapHiddenIDs.count + added.count <= 100_000 else {
+      notice = tr("Map limit reached. Go up a level first.", "树图已达到隐藏项目上限，请先返回上一层。")
+      return
+    }
+    forward.removeAll()
+    mapForward.removeAll()
+    enterMapLayer(MapLayer(added: Array(added), count: count, holds: holds))
+  }
+
+  func updateMapLevel(count: Int, holds: Int) {
+    guard var layer = mapLayers.last else { return }
+    if count == 0 {
+      // This branch no longer exists. Preserve an outstanding folder click
+      // while discarding the empty level and all of its forward history.
+      leaveMapLayers(to: mapLayers.count - 1, empty: true)
+      return
+    }
+    guard count > 0, [0, 2, 4, 6].contains(holds),
+      layer.count != count || layer.holds != holds else { return }
+    objectWillChange.send()
+    layer.count = count
+    layer.holds = holds
+    mapLayers[mapLayers.count - 1] = layer
+  }
+
+  private func enterMapLayer(_ layer: MapLayer) {
+    mapLayers.append(layer)
+    mapHiddenIDs.append(contentsOf: layer.added)
+    mapHiddenIDs.sort()
+    mapLayerChanged()
+  }
+
+  func mapLevelUp() { leaveMapLayers(to: mapLayers.count - 1) }
+
+  func leaveMapLayers(to depth: Int, empty: Bool = false) {
+    guard mapLayers.indices.contains(depth) else { return }
+    if empty {
+      mapForward.removeAll()
+    } else {
+      mapForward.append(contentsOf: mapLayers[depth...].reversed())
+    }
+    let removed = Set(mapLayers[depth...].flatMap(\.added))
+    mapHiddenIDs.removeAll { removed.contains($0) }
+    mapLayers.removeLast(mapLayers.count - depth)
+    mapLayerChanged(automatic: empty)
+  }
+
+  private func mapLayerChanged(automatic: Bool = false) {
+    if !automatic {
+      destinationRead.cancel()
+      pendingSteps = 0
+    }
+    clearSelection()
+    mapLevel &+= 1
+    changed()
+  }
+
+  private func resetMapLevels() {
+    guard inMapLevel || !mapForward.isEmpty else { return }
+    if inMapLevel { clearSelection() }
+    mapLayers = []
+    mapForward = []
+    mapHiddenIDs = []
+    mapLevel &+= 1
+  }
+
+  func navigate(_ id: UInt32) {
+    if id == view && inMapLevel { leaveMapLayers(to: 0) }
+    else { resolveNavigation([id], steps: 0) }
+  }
+  func goUp() {
+    if inMapLevel { mapLevelUp() }
+    else if let up { navigate(up) }
+  }
+  func goBack() {
+    if inMapLevel { mapLevelUp() }
+    else { travel(-1) }
+  }
+  func goForward() {
+    if pendingSteps == 0, let layer = mapForward.popLast() { enterMapLayer(layer) }
+    else { travel(1) }
+  }
 
   private func travel(_ delta: Int) {
     let steps = pendingSteps + delta
@@ -821,9 +938,16 @@ enum FinderAccess {
     }
   }
 
-  private func clearListContext() {
+  private func clearSelection() {
     selectionRead.cancel()
     selectionPending = false
+    if !selection.isEmpty { selection = [] }
+    if selected != nil { selected = nil }
+  }
+
+  private func clearListContext() {
+    resetMapLevels()
+    clearSelection()
     destinationRead.cancel()
     navigationRead.cancel()
     pendingSteps = 0
@@ -833,8 +957,6 @@ enum FinderAccess {
     listRevision = nil
     listLoading = false
     clearListRows()
-    selection = []
-    selected = nil
   }
 
   private func switchView(to id: UInt32) {
@@ -919,6 +1041,7 @@ enum FinderAccess {
   }
 
   private func listVisibilityChanged() {
+    updateMapSelectionCount()
     loadList(reset: true)
   }
 
@@ -1279,13 +1402,32 @@ enum FinderAccess {
     loadedSelectionCount = loaded
   }
 
+  // A list selection can outlive the list. While the list is open only
+  // unloaded rows need a warning, even when the same IDs are off the map.
+  private func updateMapSelectionCount() {
+    mapSelectionHiddenCount = 0
+    let ids = selection
+    guard !listVisible, inMapLevel, !ids.isEmpty else { return }
+    for id in mapHiddenIDs where ids.contains(id) {
+      mapSelectionHiddenCount += 1
+      if mapSelectionHiddenCount == ids.count { break }
+    }
+  }
+
   struct SelectionSnapshot: Equatable {
     let generation: UInt32
     let view: UInt32
+    let mapLevel: UInt32
     let ids: Set<UInt32>
     let outsideList: Int?  // No pagination boundary when browsing the map alone.
+    let hiddenOnMap: Int
 
     var summary: String {
+      if hiddenOnMap > 0 {
+        return tr(
+          "\(ids.count) selected · \(hiddenOnMap) hidden on map",
+          "已选 \(ids.count) 项 · 树图隐藏 \(hiddenOnMap) 项")
+      }
       guard let outsideList, outsideList > 0 else { return tr("\(ids.count) selected", "已选 \(ids.count) 项") }
       return tr(
         "\(ids.count) selected · \(outsideList) outside loaded rows",
@@ -1293,14 +1435,15 @@ enum FinderAccess {
     }
 
     func needsConfirmation(permanent: Bool, alwaysConfirm: Bool = false) -> Bool {
-      permanent || alwaysConfirm || (outsideList ?? 0) > 0
+      permanent || alwaysConfirm || hiddenOnMap > 0 || (outsideList ?? 0) > 0
     }
   }
 
   var selectionSnapshot: SelectionSnapshot {
     SelectionSnapshot(
-      generation: generation, view: view, ids: selection,
-      outsideList: listVisible ? selection.count - loadedSelectionCount : nil)
+      generation: generation, view: view, mapLevel: mapLevel, ids: selection,
+      outsideList: listVisible ? selection.count - loadedSelectionCount : nil,
+      hiddenOnMap: mapSelectionHiddenCount)
   }
 
   func remove(permanent: Bool, alwaysConfirm: Bool = false) {
@@ -1375,7 +1518,7 @@ enum FinderAccess {
       DispatchQueue.main.async {
         guard let self, self.generation == gen else { return }
         self.operation = false
-        if self.view == request.view && self.selection == request.ids {
+        if self.view == request.view && self.mapLevel == request.mapLevel && self.selection == request.ids {
           self.selection = []
           self.selected = nil
         }

@@ -25,11 +25,12 @@ import Foundation
     try testListPaging(in: root)
     try testLiveList(in: root)
     try testQueuedNavigation(in: root)
+    try testMapLevels(in: root)
     try testQueuedSelection(in: root)
     try testFileList(in: root)
     if CommandLine.arguments.contains("--list-only") {
       print(
-        "Passed map state, layout scheme and diagnostics, slow volumes, list paging, live ordering, directory removal and AppKit list interactions"
+        "Passed map state, layout scheme and diagnostics, slow volumes, map levels, list paging, live ordering, directory removal and AppKit list interactions"
       )
       return
     }
@@ -155,7 +156,7 @@ import Foundation
     try wait { cacheStore.status.done }
     cacheStore.close()
     if localOnly {
-      print("Passed local native tests including selection bursts, navigation, layout, file identity, temporary removal, Touch Bar state and cache policy. Skipped system Trash/Undo and FSEvents delivery.")
+      print("Passed local native tests including selection bursts, navigation, map levels, layout, file identity, temporary removal, Touch Bar state and cache policy. Skipped system Trash/Undo and FSEvents delivery.")
       return
     }
     print(
@@ -446,6 +447,131 @@ import Foundation
     store.navigate(file)
     try drain()
     assert(store.view == b && store.history == [0] && store.forward.isEmpty)
+  }
+
+  @MainActor static func testMapLevels(in root: URL) throws {
+    let fm = FileManager.default
+    let dir = root.appendingPathComponent("map-layers", isDirectory: true)
+    let sub = dir.appendingPathComponent("sub", isDirectory: true)
+    try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    for name in ["one", "two", "three"] {
+      try Data([1]).write(to: dir.appendingPathComponent(name))
+    }
+    try Data([1]).write(to: sub.appendingPathComponent("nested"))
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.listVisible = true
+    store.start(dir)
+    try wait { store.status.done && store.entries.count == 4 && store.crumbs.last?.id == 0 }
+    store.monitor?.stop()
+    let rows = store.entries
+    let files = rows.filter { !$0.dir }.map(\.id).sorted()
+    let folder = rows.first { $0.dir }!.id
+    assert(store.mapLevel == 0 && !store.canGoUp && !store.canGoBack && !store.canGoForward)
+
+    // Supersede both reads before either callback can run. Changing just the
+    // map must neither reload the list nor allow an old detail to reappear.
+    store.select([files[0]])
+    store.navigate(folder)
+    store.openMapLevel(ids: [], count: 4, holds: 6)
+    let barrier = DispatchSemaphore(value: 0)
+    store.worker.async { DispatchQueue.main.async { barrier.signal() } }
+    try wait { barrier.wait(timeout: .now()) == .success }
+    assert(store.view == 0 && store.mapLevel == 1 && store.inMapLevel && store.mapHiddenIDs.isEmpty)
+    assert(store.entries == rows && store.listTotal == 4 && !store.listLoading)
+    assert(store.history.isEmpty && store.forward.isEmpty && store.selected == nil && !store.canDelete)
+    assert(store.canGoUp && store.canGoBack && !store.canGoForward)
+    store.openMapLevel(ids: [], count: 1, holds: 2)
+    assert(store.mapLevel == 1)
+    store.openMapLevel(ids: [files[2], files[0], files[2]], count: 2, holds: 6)
+    let hidden = [files[0], files[2]]
+    assert(store.mapLevel == 2 && store.mapHiddenIDs == hidden)
+    store.openMapLevel(ids: hidden, count: 1, holds: 2)
+    assert(store.mapLevel == 2)
+    store.select([files[0], files[1]])
+    try wait { store.selected?.id == files[0] }
+    store.updateMapLevel(count: 1, holds: 4)
+    assert(store.mapLayers.last?.title == tr("1 small folder", "1 个小文件夹"))
+    assert(store.mapLevel == 2 && store.mapHiddenIDs == hidden && store.entries == rows)
+    let loaded = store.selectionSnapshot
+    assert(loaded.hiddenOnMap == 0 && loaded.outsideList == 0 && !loaded.needsConfirmation(permanent: false))
+    store.listVisible = false
+    let closed = store.selectionSnapshot
+    assert(closed.ids == loaded.ids && closed.hiddenOnMap == 1 && closed.outsideList == nil)
+    assert(closed.needsConfirmation(permanent: false))
+    store.listVisible = true
+    assert(store.selectionSnapshot.hiddenOnMap == 0 && store.selectionSnapshot.outsideList == 2)
+    try wait { store.entries == rows }
+    assert(store.selectionSnapshot == loaded)
+
+    let touch = TouchBarAnchor.Controller(store)
+    touch.install()
+    guard let bar = touch.bar else { fatalError("Touch Bar missing") }
+    for name in ["up", "back"] {
+      _ = touch.touchBar(bar, makeItemForIdentifier: touch.identifier(name))
+      assert(touch.buttons[name]?.isEnabled == true)
+    }
+    touch.up()
+    assert(store.mapLevel == 3 && store.mapLayers.count == 1 && store.mapHiddenIDs.isEmpty)
+    assert(store.selection.isEmpty && store.selected == nil && store.canGoForward)
+    touch.back()
+    assert(store.mapLevel == 4 && !store.inMapLevel && !store.canGoUp && !store.canGoBack)
+    store.goForward()
+    store.goForward()
+    assert(store.mapLevel == 6 && store.mapHiddenIDs == hidden && !store.canGoForward)
+    store.select(Array(loaded.ids))
+    assert(store.selectionSnapshot != loaded, "revisiting a layer must invalidate an old confirmation")
+    store.openMapLevel(ids: [files[1], files[2]], count: 1, holds: 2)
+    assert(store.mapHiddenIDs == files)
+    store.leaveMapLayers(to: 1)
+    assert(store.mapLayers.count == 1 && store.mapHiddenIDs.isEmpty)
+    store.goForward()
+    assert(store.mapHiddenIDs == hidden)
+    store.updateMapLevel(count: 0, holds: 0)
+    assert(store.mapLayers.count == 1 && !store.canGoForward)
+    store.navigate(0)
+    assert(!store.inMapLevel && store.canGoForward && store.history.isEmpty)
+    store.openMapLevel(ids: [files[1]], count: 3, holds: 0)
+    assert(!store.canGoForward && store.mapHiddenIDs == [files[1]])
+    let beforeMode = store.mapLevel
+    store.setLogical(true)
+    assert(!store.inMapLevel && !store.canGoForward && store.mapLevel == beforeMode + 1)
+    try wait { !store.listLoading }
+    store.notice = nil
+    store.openMapLevel(ids: Array(1...402), count: 1, holds: 2)
+    assert(store.notice != nil && !store.inMapLevel)
+    store.openMapLevel(ids: [0x8000_0000], count: 1, holds: 2)
+    assert(!store.inMapLevel)
+
+    // An automatic retreat must not supersede an explicit folder click.
+    store.openMapLevel(ids: files, count: 1, holds: 4)
+    store.navigate(folder)
+    store.updateMapLevel(count: 0, holds: 0)
+    try wait { store.view == folder && store.up == 0 && store.entries.count == 1 }
+    assert(!store.canGoForward && store.mapHiddenIDs.isEmpty)
+    store.openMapLevel(ids: [], count: 1, holds: 2)
+    store.goUp()
+    assert(store.view == folder && !store.inMapLevel)
+    store.goBack()
+    store.goForward() // cancel a pending directory Back before replaying levels
+    assert(store.view == folder && !store.inMapLevel)
+    store.goForward()
+    assert(store.inMapLevel)
+    store.goBack()
+    store.goBack()
+    try wait { store.view == 0 && store.entries.count == 4 }
+    assert(!store.inMapLevel && store.forward == [folder])
+    store.openMapLevel(ids: files, count: 1, holds: 4)
+    assert(!store.canGoForward)
+    store.navigate(folder)
+    try wait { store.view == folder && store.entries.count == 1 }
+    assert(!store.inMapLevel && store.mapHiddenIDs.isEmpty && !store.canGoForward)
+    store.openMapLevel(ids: [], count: 1, holds: 2)
+    let beforeScan = store.mapLevel
+    store.rescan()
+    assert(store.mapLevel == beforeScan + 1 && !store.inMapLevel && !store.canGoForward)
+    try wait { store.status.done && store.view == 0 && store.entries.count == 4 }
   }
 
   @MainActor static func testLiveList(in root: URL) throws {
