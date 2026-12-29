@@ -2,7 +2,10 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-@main struct TesseraApp: App {
+#if !TESSERA_TEST
+@main
+#endif
+struct TesseraApp: App {
   @StateObject private var store = Store(requireAccessSetup: true, browserDefaults: .standard)
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
   var body: some Scene {
@@ -244,6 +247,24 @@ private struct SearchBar: View {
   }
 }
 
+private struct RenderReadout: View {
+  @ObservedObject var metrics: RenderMetrics
+
+  var body: some View {
+    if let stats = metrics.status {
+      if let fps = stats.lastWindowFps, fps > 0 {
+        Text("\(fps, specifier: "%.1f") FPS").monospacedDigit()
+          .help(tr("Most recent full second of continuous animation",
+                   "最近一个完整的连续动画秒内测得的帧率"))
+      }
+      Text(
+        "\(stats.gpu ? "WebGL2 · GPU" : "Canvas 2D") · \(stats.frameMs, specifier: "%.1f") ms · \(stats.rects) tiles"
+      )
+      .monospacedDigit()
+    }
+  }
+}
+
 struct Content: View {
   @ObservedObject var store: Store
   var body: some View {
@@ -375,17 +396,7 @@ struct Content: View {
                   .help(tr("Rescan to see file changes.", "请重新扫描以查看文件变更。"))
               }
             }
-            if store.showRenderStatus, let stats = store.renderStatus {
-              if let fps = stats.lastWindowFps, fps > 0 {
-                Text("\(fps, specifier: "%.1f") FPS").monospacedDigit()
-                  .help(tr("Most recent full second of continuous animation",
-                           "最近一个完整的连续动画秒内测得的帧率"))
-              }
-              Text(
-                "\(stats.gpu ? "WebGL2 · GPU" : "Canvas 2D") · \(stats.frameMs, specifier: "%.1f") ms · \(stats.rects) tiles"
-              )
-              .monospacedDigit()
-            }
+            if store.showRenderStatus { RenderReadout(metrics: store.renderMetrics) }
             Text(
               "\(store.status.files.formatted()) \(tr("files","个文件")) · \(store.status.dirs.formatted()) \(tr("folders","个文件夹"))"
             ).monospacedDigit()

@@ -149,7 +149,16 @@ func reasonText(_ key: String) -> String {
   }
 }
 
-struct RenderStatus: Decodable {
+// Diagnostic samples arrive several times per second. Only the status
+// readout observes them, so they do not invalidate the whole browser.
+@MainActor final class RenderMetrics: ObservableObject {
+  @Published private(set) var status: RenderStatus?
+  func update(_ value: RenderStatus?) {
+    if status != value { status = value }
+  }
+}
+
+struct RenderStatus: Decodable, Equatable {
   let gpu: Bool
   let frameMs: Double
   let fps: Int
@@ -242,8 +251,10 @@ enum FinderAccess {
 }
 
 @MainActor final class Store: NSObject, ObservableObject {
-  @Published var showRenderStatus = false
-  @Published var renderStatus: RenderStatus?
+  let renderMetrics = RenderMetrics()
+  @Published var showRenderStatus = false {
+    didSet { if !showRenderStatus { renderMetrics.update(nil) } }
+  }
   @Published var accessSetupPresented = false
   @Published private(set) var accessSetupBusy = false
   @Published var accessScope: ScanAccessScope = .folders
@@ -258,7 +269,9 @@ enum FinderAccess {
   @Published private var mountedPermissionLocations: [ScanPermissionLocation] = []
   @Published var root: URL?
   @Published var status = ScanStatus()
-  @Published var generation: UInt32 = 0
+  @Published var generation: UInt32 = 0 {
+    didSet { if oldValue != generation { renderMetrics.update(nil) } }
+  }
   @Published var view: UInt32 = 0
   let browser: BrowserPreferences
   @Published private(set) var logical = false {

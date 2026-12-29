@@ -232,8 +232,8 @@ export class TreemapEngine {
   readonly mouse = { x: -1, y: -1, in: false, moved: false };
   readonly stats: EngineStats = { rects: 0, fps: 0, frameMs: 0, busy: false, gpu: false };
   onStats: ((s: EngineStats) => void) | null = null;
-  /** Optional observation of actual engine draws. Never schedules a frame. */
-  onFrame: ((now: number, continues: boolean) => void) | null = null;
+  /** The rAF timestamp and the actual callback start can differ. Never schedules a frame. */
+  onFrame: ((now: number, continues: boolean, startedMs: number) => void) | null = null;
   /** Latest CPU draw time, without the smoothing used by the status bar. */
   lastDrawMs = 0;
   private ctx: CanvasRenderingContext2D;
@@ -243,7 +243,9 @@ export class TreemapEngine {
   private raf = 0;
   private lastNow = 0;
   private frames: number[] = [];
-  private statsAt = 0;
+  private statsAt = -Infinity;
+  private reportedRects = 0;
+  private reportedGpu = false;
   /**
    * The settled scene, cached in device pixels. While nothing moves, a frame restores only
    * the regions whose overlay changed from here and redraws the overlay inside them, so
@@ -542,12 +544,19 @@ export class TreemapEngine {
     else this.frames.length = 0;
     memory.painted(!going, now);
     this.stats.fps = this.frames.length;
-    if (this.statsAt === 0 || this.stats.busy !== going || now - this.statsAt > 250) {
-      this.stats.busy = going;
+    // A static layout can replace the empty first paint before the next
+    // periodic report. There may be no further callbacks to correct its count.
+    const report = this.stats.busy !== going || now - this.statsAt > 250 ||
+      this.reportedGpu !== this.stats.gpu || (!going && this.reportedRects !== this.stats.rects);
+    this.stats.busy = going;
+    // The final callback can complete a full pacing window.
+    this.onFrame?.(now, going, t0);
+    if (report) {
       this.statsAt = now;
+      this.reportedRects = this.stats.rects;
+      this.reportedGpu = this.stats.gpu;
       this.onStats?.(this.stats);
     }
-    this.onFrame?.(now, going);
   };
 
   /**

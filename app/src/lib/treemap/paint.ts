@@ -122,15 +122,17 @@ function snapBox(it: Item, dpr: number): Box {
   return { x: x0, y: y0, w: Math.round((it.x + it.w) * dpr) / dpr - x0, h: Math.round((it.y + it.h) * dpr) / dpr - y0 };
 }
 
+// A painter owns exactly two fonts. Keep measurements apart by weight
+// without asking Canvas to serialize its current font for every tile and
+// every ellipsis candidate. The caller sets the matching font before use.
 class TextFit {
   private w = new Map<string, number>();
   measure(ctx: CanvasRenderingContext2D, s: string) {
-    const k = ctx.font + '\u0001' + s;
-    let v = this.w.get(k);
+    let v = this.w.get(s);
     if (v === undefined) {
       v = ctx.measureText(s).width;
-      if (this.w.size > 40000) this.w.clear();
-      this.w.set(k, v);
+      if (this.w.size >= 20000) this.w.clear();
+      this.w.set(s, v);
     }
     return v;
   }
@@ -152,11 +154,11 @@ class TextFit {
   }
 }
 
-export const textFit = new TextFit();
-
 type Pat = { pat: CanvasPattern; size: number };
 
 export class FluentPainter implements Painter {
+  private readonly regular = new TextFit();
+  private readonly semibold = new TextFit();
   private readonly regularFont: string;
   private readonly semiboldFont: string;
 
@@ -175,7 +177,8 @@ export class FluentPainter implements Painter {
     this.pats.clear();
     this.strokes.clear();
     this.bandTones.clear();
-    textFit.clear();
+    this.regular.clear();
+    this.semibold.clear();
   }
 
   private bandTone(fill: string, dark: boolean) {
@@ -342,13 +345,13 @@ export class FluentPainter implements Painter {
         this.special(ctx, it, b, S);
         continue;
       }
-      ctx.globalAlpha = it.va * (r.flags & Flag.Cloud ? 0.55 : 1);
+      const a = it.va * (r.flags & Flag.Cloud ? 0.55 : 1);
       if (gpu) {
-        const a = ctx.globalAlpha;
         this.gpuTile(gpu, b, dpr, gpu.color(leafFill(it), a), outlined(it) ? gpu.color(t['tm-leafdir-stroke'], a) : null);
         if (overlaid(r)) overlays.push(it);
         continue;
       }
+      ctx.globalAlpha = a;
       ctx.beginPath();
       if (b.w < 5 || b.h < 5) ctx.rect(b.x, b.y, b.w, b.h);
       else ctx.roundRect(b.x, b.y, b.w, b.h, paintStyle.radius);
@@ -625,10 +628,10 @@ export class FluentPainter implements Painter {
     }
     ctx.font = this.regularFont;
     const sz = fmtBytes(r.size);
-    const sw = textFit.measure(ctx, sz);
+    const sw = this.regular.measure(ctx, sz);
     const showSize = b.w > sw + 96;
     ctx.font = this.semiboldFont;
-    const nm = textFit.fit(ctx, r.name, b.x + b.w - x - 8 - (showSize ? sw + 10 : 0));
+    const nm = this.semibold.fit(ctx, r.name, b.x + b.w - x - 8 - (showSize ? sw + 10 : 0));
     if (nm) {
       ctx.fillStyle = t['tm-folder-text'];
       ctx.fillText(nm, x, base);
@@ -638,7 +641,7 @@ export class FluentPainter implements Painter {
       ctx.fillStyle = t['text-3'];
       ctx.fillText(sz, b.x + b.w - sw - 8, base);
     } else if (roomBelow >= SIZE_LINE) {
-      const s = textFit.fit(ctx, sz, b.w - 16);
+      const s = this.regular.fit(ctx, sz, b.w - 16);
       if (s) {
         ctx.fillStyle = t['text-2'];
         ctx.fillText(s, b.x + 8, yW + 14);
@@ -658,10 +661,10 @@ export class FluentPainter implements Painter {
     }
     ctx.font = this.regularFont;
     const sz = fmtBytes(r.size);
-    const sw = textFit.measure(ctx, sz);
+    const sw = this.regular.measure(ctx, sz);
     const showSize = b.w > sw + 96;
     ctx.font = this.semiboldFont;
-    const nm = textFit.fit(ctx, r.name, b.x + b.w - x - 8 - (showSize ? sw + 10 : 0));
+    const nm = this.semibold.fit(ctx, r.name, b.x + b.w - x - 8 - (showSize ? sw + 10 : 0));
     if (nm) {
       ctx.fillStyle = t['tm-folder-text'];
       ctx.fillText(nm, x, base);
@@ -676,13 +679,13 @@ export class FluentPainter implements Painter {
   private label(ctx: CanvasRenderingContext2D, name: string, bytes: number, b: Box, ink: string, ink2: string) {
     const px = 7;
     ctx.font = this.regularFont;
-    const nm = textFit.fit(ctx, name, b.w - px * 2);
+    const nm = this.regular.fit(ctx, name, b.w - px * 2);
     if (!nm) return;
     ctx.fillStyle = ink;
     ctx.fillText(nm, b.x + px, b.y + 16);
     if (b.h >= 16 + LINE + 6) {
       ctx.font = this.semiboldFont;
-      const s = textFit.fit(ctx, fmtBytes(bytes), b.w - px * 2);
+      const s = this.semibold.fit(ctx, fmtBytes(bytes), b.w - px * 2);
       if (s) {
         ctx.fillStyle = ink2;
         ctx.fillText(s, b.x + px, b.y + 16 + LINE);
@@ -712,14 +715,14 @@ export class FluentPainter implements Painter {
     if (b.w >= 60 && b.h >= 22) {
       const name = free ? tr('free') : tr('unscanned');
       ctx.font = this.semiboldFont;
-      const nm = textFit.fit(ctx, name, b.w - 16);
+      const nm = this.semibold.fit(ctx, name, b.w - 16);
       if (!nm) return;
       ctx.fillStyle = free ? t.accent : t['text-2'];
       ctx.fillText(nm, b.x + 8, b.y + 17);
       if (b.h >= 40) {
         ctx.font = this.regularFont;
         ctx.fillStyle = t['text-3'];
-        ctx.fillText(textFit.fit(ctx, fmtBytes(it.r.size), b.w - 16), b.x + 8, b.y + 17 + LINE);
+        ctx.fillText(this.regular.fit(ctx, fmtBytes(it.r.size), b.w - 16), b.x + 8, b.y + 17 + LINE);
       }
     }
   }

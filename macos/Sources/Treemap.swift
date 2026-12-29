@@ -178,7 +178,7 @@ struct Treemap: NSViewRepresentable {
       case "render-status":
         if store.showRenderStatus, let stats = body["stats"], let data = try? JSONSerialization.data(withJSONObject: stats)
         {
-          store.renderStatus = try? JSONDecoder().decode(RenderStatus.self, from: data)
+          store.renderMetrics.update(try? JSONDecoder().decode(RenderStatus.self, from: data))
         }
       case "select":
         guard let ids = body["ids"] as? [NSNumber], ids.count <= 100_000 else {

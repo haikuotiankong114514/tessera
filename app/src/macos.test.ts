@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SlowFrames } from './lib/treemap/slow-frames';
 import { encodeLayout, groupId, Kind, NONE, Note, type Rect } from './lib/backend/codec';
 
 // Drive the same entry point as WKWebView, keeping the real codec, engine,
@@ -14,6 +15,7 @@ type Bridge = {
   measure(): { requests: number; layoutBytes: number; layoutTrace: { outcome: string }[];
     pacing?: { intervals: number; over25ms: number; maxIntervalMs: number };
     frameTrace: { phase: string; intervalMs?: number; waitMs?: number }[];
+    slowFrameTrace?: unknown[]; longTaskTrace?: unknown[];
     errors: string[]; stats: { rects: number } };
   dispose(): void;
 };
@@ -116,6 +118,41 @@ afterEach(() => {
 });
 
 describe('macOS layout bridge', () => {
+  it('moves wrapping tooltips without a synchronous layout read', async () => {
+    const { update, reply, input, tip } = web;
+    const label = '很长的文件名'.repeat(50);
+    update();
+    await reply(0, layout([tile(1, 0), { ...tile(2, 540, label), h: 360 }]));
+    const read = vi.fn(() => 42);
+    Object.defineProperties(tip, { offsetWidth: { get: read }, offsetHeight: { get: read } });
+    input('pointermove', 10);
+    input('pointermove', 635, { offsetY: 355 });
+    expect(tip.hidden).toBe(false);
+    expect(tip.textContent).toBe(label);
+    expect(tip.style).toMatchObject({
+      transform: 'translate(clamp(0px, 647px, 100vw - 100% - 8px), clamp(0px, 371px, 100vh - 100% - 8px))',
+    });
+    expect(read).not.toHaveBeenCalled();
+    input('pointerleave', 635);
+    expect(tip.hidden).toBe(true);
+  });
+
+  it('caches repeated labels by font weight without reading Canvas font back', async () => {
+    const { update, reply, draw, ctx } = web;
+    update();
+    const font = vi.fn(() => '');
+    Object.defineProperty(ctx, 'font', { get: font, set: () => {} });
+    const file = { ...tile(1, 0, '1 KB'), size: 1024 };
+    await reply(0, layout([file, { ...file, id: 2, x: 100 }]));
+    ctx.measureText.mockClear();
+    draw(10);
+    expect(ctx.measureText.mock.calls.filter(([s]) => s === '1 KB')).toHaveLength(2);
+    expect(font).not.toHaveBeenCalled();
+    update({ scheme: 'dark' });
+    draw(20);
+    expect(ctx.measureText.mock.calls.filter(([s]) => s === '1 KB')).toHaveLength(4);
+  });
+
   it('waits for a ready active scan and nonzero size, then requests only the newest view', async () => {
     const { update, calls, posts, query, resize, reply } = web;
     expect(posts).toMatchObject([{ action: 'ready' }]);
@@ -395,12 +432,40 @@ describe('macOS engine frame diagnostics', () => {
     web.draw(performance.now());
   }
 
+  it('reports the first nonempty static layout even after a recent empty paint', async () => {
+    const { update, reply, posts, frames } = web;
+    update({ showStats: true });
+    await tick(16);
+    expect(posts.at(-1)).toMatchObject({ action: 'render-status', stats: { rects: 0, busy: false } });
+    await vi.advanceTimersByTimeAsync(100);
+    await reply(0, layout([small]));
+    await tick(16);
+    expect(posts.at(-1)).toMatchObject({ action: 'render-status', stats: { rects: 1, busy: false } });
+    expect(frames.size).toBe(0);
+  });
+
+  it('publishes a pacing second completed by the final frame without scheduling more work', async () => {
+    const { update, reply, posts, frames } = web;
+    update({ showStats: true, reduced: false });
+    await reply(0, layout([small]));
+    await tick(10);
+    for (let i = 0; i < 50; i++) {
+      if (i % 10 === 0) update({ filter: i % 20 === 0 ? 2 : undefined });
+      await tick(20);
+    }
+    update({ reduced: true });
+    await tick(20);
+    expect(posts.at(-1)).toMatchObject({ action: 'render-status', stats: { busy: false, lastWindowFps: 50 } });
+    expect(frames.size).toBe(0);
+  });
+
   it('leaves diagnostics off by default and does not schedule idle callbacks when enabled', async () => {
     const { api, update, reply, frames, input } = web;
     update();
     await reply(0, layout([small]));
     await tick(16);
     expect(api.measure().frameTrace).toEqual([]);
+    expect(api.measure().slowFrameTrace).toBeUndefined();
     update({ showStats: true });
     await tick(16);
     expect(frames.size).toBe(0);
@@ -437,6 +502,85 @@ describe('macOS engine frame diagnostics', () => {
     await reply(1, layout([]));
   });
 
+  it('uses actual callback entry times for layout correlation and the prior phase for a gap', async () => {
+    vi.stubGlobal('PerformanceObserver', undefined);
+    const { api, update, reply, input, draw } = web;
+    update({ traceLayouts: true, reduced: false });
+    await reply(0, layout([small]));
+    await tick(8);
+    input('pointermove', 10);
+    await tick(6);
+    update({ rev: 2 });
+    await vi.advanceTimersByTimeAsync(40);
+    await reply(1, null, 204);
+    input('pointerdown', 10);
+    await vi.advanceTimersByTimeAsync(41);
+    draw(75); // Assigned rAF stamp is 20 ms behind actual callback entry.
+    const report = api.measure();
+    expect(report.layoutTrace[1]).toMatchObject({ startMs: 14, roundTripMs: 40 });
+    expect(report.slowFrameTrace).toEqual([
+      { phase: 'hover', startMs: 14, endMs: 95, intervalMs: 61, previousDrawMs: 0, layoutWorkMs: 0 },
+    ]);
+    expect(report.longTaskTrace).toBeUndefined();
+    update({ generation: 2 });
+    expect(api.measure().slowFrameTrace).toEqual([]);
+    update({ traceLayouts: false });
+    expect(api.measure().slowFrameTrace).toBeUndefined();
+  });
+
+  it('retains only slow intervals, with preceding draw and synchronous layout work', () => {
+    const trace = new SlowFrames();
+    trace.layout(7);
+    trace.frame(null, 1, 1);
+    trace.frame({ at: 1, startedMs: 1, drawMs: 10 }, 26, 26); // Exactly 25 ms.
+    expect(trace.snapshot().slowFrameTrace).toEqual([]);
+    for (let i = 0; i < 121; i++) {
+      const at = 26 + i * 40;
+      trace.layout(2);
+      trace.layout(16);
+      trace.frame({ at, startedMs: at, drawMs: 17 }, at + 40, at + 40);
+    }
+    const gaps = trace.snapshot().slowFrameTrace;
+    expect(gaps).toHaveLength(120);
+    expect(gaps[0]).toEqual({ phase: 'unknown', startMs: 66, endMs: 106, intervalMs: 40,
+      previousDrawMs: 17, layoutWorkMs: 18 });
+    expect(gaps.at(-1)?.layoutWorkMs).toBe(18);
+  });
+
+  it('collects only bounded task timings during active diagnostics and ignores late observers', () => {
+    const { api, update } = web;
+    const callbacks: ((list: { getEntries(): unknown[] }) => void)[] = [];
+    const observe = vi.fn(), disconnect = vi.fn();
+    const queued: unknown[] = [];
+    vi.stubGlobal('PerformanceObserver', class {
+      static supportedEntryTypes = ['longtask'];
+      constructor(cb: typeof callbacks[number]) { callbacks.push(cb); }
+      observe = observe;
+      disconnect = disconnect;
+      takeRecords() { return queued.splice(0); }
+    });
+    update();
+    expect(observe).not.toHaveBeenCalled();
+    update({ showStats: true });
+    update({ rev: 2 });
+    expect(observe).toHaveBeenCalledTimes(1);
+    const entry = { entryType: 'longtask', name: 'private', startTime: 4, duration: 55 };
+    callbacks[0]({ getEntries: () => Array(120).fill(entry) });
+    queued.push({ ...entry, startTime: 100 });
+    const trace = api.measure().longTaskTrace;
+    expect(trace).toHaveLength(120);
+    expect(trace?.at(-1)).toEqual({ startMs: 100, durationMs: 55 });
+    update({ active: false });
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    update({ active: true });
+    update({ generation: 2 });
+    callbacks[0]({ getEntries: () => [entry] });
+    callbacks[1]({ getEntries: () => [entry] });
+    expect(api.measure().longTaskTrace).toEqual([]);
+    api.dispose();
+    expect(disconnect).toHaveBeenCalledTimes(3);
+  });
+
   it.each(['native', 'document'])('does not count time across %s backgrounding', async reason => {
     const { api, update, reply, input, doc } = web;
     update({ traceLayouts: true, reduced: false });
@@ -454,6 +598,7 @@ describe('macOS engine frame diagnostics', () => {
     await tick(8);
     expect(api.measure().frameTrace).toEqual([...before, { phase: 'selection', waitMs: 8 }]);
     expect(api.measure().pacing?.intervals).toBe(0);
+    expect(api.measure().slowFrameTrace).toEqual([]);
     if (reason === 'native') await reply(1, null, 204);
   });
 

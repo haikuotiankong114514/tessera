@@ -29,6 +29,35 @@ function engine(scanning = false, sel: EngineHost['sel'] = new Set<number>()) {
 }
 
 describe('scan scheduling', () => {
+  it('throttles changing counts while busy and reports final data after frame observation', () => {
+    const callbacks: FrameRequestCallback[] = [];
+    const ctx = { setTransform() {}, clearRect() {}, drawImage() {} };
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => ctx }) });
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => callbacks.push(cb));
+    try {
+      const e = engine(true);
+      e.painter.inOverlay = it => it.r.kind === Kind.Unscanned;
+      const reports: number[][] = [];
+      let frames = 0;
+      e.onFrame = () => { frames++; };
+      e.onStats = s => reports.push([frames, s.rects]);
+      const scan = { ...rect(1, 0, 0, 50, 50), kind: Kind.Unscanned };
+      const file = rect(2, 50, 0, 50, 50);
+      e.apply(layout([scan]), 'instant');
+      callbacks.shift()!(0);
+      e.apply(layout([scan, file]), 'instant');
+      callbacks.shift()!(16);
+      e.apply(layout([file]), 'instant');
+      callbacks.shift()!(32);
+      e.kick();
+      callbacks.shift()!(48);
+      expect(reports).toEqual([[1, 1], [3, 1]]);
+      expect(callbacks).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([Kind.File, Kind.Unscanned])('only repaints animated scan overlays (kind %i)', kind => {
     const callbacks: FrameRequestCallback[] = [];
     const ctx = { setTransform() {}, clearRect() {}, drawImage() {} };
@@ -45,13 +74,13 @@ describe('scan scheduling', () => {
       };
       e.apply(layout([{ ...rect(1, 0, 0, 50, 50), kind }]), 'instant');
       callbacks.shift()!(16);
-      expect(observed).toHaveBeenCalledWith(16, kind === Kind.Unscanned);
+      expect(observed).toHaveBeenCalledWith(16, kind === Kind.Unscanned, expect.any(Number));
       expect(overlays[0]).toEqual(kind === Kind.Unscanned ? [1] : []);
       expect(callbacks).toHaveLength(kind === Kind.Unscanned ? 1 : 0);
       e.apply(layout([]), 'instant');
       expect(callbacks).toHaveLength(1);
       callbacks.shift()!(32);
-      expect(observed).toHaveBeenLastCalledWith(32, false);
+      expect(observed).toHaveBeenLastCalledWith(32, false, expect.any(Number));
       expect(observed).toHaveBeenCalledTimes(2);
       expect(callbacks).toHaveLength(0);
     } finally {

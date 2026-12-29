@@ -77,12 +77,12 @@ import WebKit
       String(
         data: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]),
         encoding: .utf8)!)
-    assert(store.renderStatus == nil)
+    assert(store.renderMetrics.status == nil)
     store.showRenderStatus = true
     store.scanFrames &+= 1
     coordinator.update()
-    try wait { store.renderStatus != nil && !coordinator.diagnostics.samples.isEmpty }
-    assert(store.renderStatus!.rects > 0)
+    try wait { store.renderMetrics.status != nil && !coordinator.diagnostics.samples.isEmpty }
+    assert(store.renderMetrics.status!.rects > 0)
     let id = coordinator.diagnostics.samples.last!["id"] as! UInt64
     var joined: Bool?
     web.callAsyncJavaScript(
@@ -105,7 +105,7 @@ import WebKit
     store.showRenderStatus = false
     coordinator.update()
     assert(coordinator.diagnostics.samples.isEmpty)
-    store.renderStatus = nil
+    assert(store.renderMetrics.status == nil)
 
     // The first empty layout is delivered in full. The last one is a 204
     // because only the scan state changed. Exercise the real scheme handler.
@@ -155,7 +155,7 @@ import WebKit
     assert(
       messages == ["200,204", "Discovering files…", "No files to display"],
       resultError ?? "Unexpected empty view responses: \(String(describing: messages))")
-    assert(store.renderStatus == nil, "late stats must be ignored after closing diagnostics")
+    assert(store.renderMetrics.status == nil, "late stats must be ignored after closing diagnostics")
     try checkGroup(web, store: store, folder: crowdedID)
     store.close()
   }

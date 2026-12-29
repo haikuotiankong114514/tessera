@@ -7,6 +7,7 @@ import { makeTheme } from './lib/theme';
 import { makeColoring } from './lib/coloring';
 import { AGE_EDGES } from './lib/age';
 import { FramePacing } from './lib/treemap/pacing';
+import { SlowFrames, type FramePhase as Phase } from './lib/treemap/slow-frames';
 import { decodeLayout, isNodeId, Kind, NONE, Note, type Rect } from './lib/backend/codec';
 import { groupName, setLang, t } from './lib/i18n.svelte';
 
@@ -58,7 +59,7 @@ const metrics = { requests: 0, layoutBytes: 0, decodedMs: [] as number[], roundT
 type LayoutTrace = {
   id: number; generation: number; view: number; width: number; height: number; force: boolean;
   status: number; outcome: 'applied' | 'unchanged' | 'stale' | 'error';
-  roundTripMs: number; decodedMs: number; applyMs: number; nextFrameMs?: number;
+  startMs: number; roundTripMs: number; decodedMs: number; applyMs: number; nextFrameMs?: number;
 };
 const layoutTrace: LayoutTrace[] = [];
 let traceId = 0;
@@ -67,7 +68,6 @@ function tracing(s: State) { return s.showStats || !!s.traceLayouts; }
 
 // Observe frames the engine already draws. A new burst has no interval back
 // to the previous one, even if the user was idle for only a few milliseconds.
-type Phase = 'resize' | 'hover' | 'selection' | 'filter' | 'layout';
 type FrameMark = { phase: Phase; at: number };
 type FrameSample = { phase: Phase; waitMs?: number; intervalMs?: number };
 const frameTrace: FrameSample[] = [];
@@ -75,36 +75,43 @@ let frameHead = 0;
 let pacing: FramePacing | undefined;
 let frameSession = 0;
 let trigger: FrameMark | null = null;
-let continuing: FrameMark | null = null;
+let continuing: { phase?: Phase; at: number; startedMs: number; drawMs: number } | null = null;
+let slowFrames: SlowFrames | undefined;
 
 function markFrame(phase: Phase) {
   // Several events can request the same frame. Keep its first trigger.
   if (engine.onFrame && !trigger) trigger = { phase, at: performance.now() };
 }
-function recordFrame(now: number, continues: boolean) {
+function recordFrame(now: number, continues: boolean, startedMs: number) {
   pacing?.frame(now, continues, engine.lastDrawMs);
+  slowFrames?.frame(continuing, now, startedMs);
   const phase = trigger?.phase ?? continuing?.phase;
-  if (!phase) return;
-  const sample: FrameSample = { phase };
   // WebKit can assign a frame timestamp earlier than a same-frame event.
-  if (trigger && now >= trigger.at) sample.waitMs = now - trigger.at;
-  if (continuing && now > continuing.at) sample.intervalMs = now - continuing.at;
-  if (sample.waitMs !== undefined || sample.intervalMs !== undefined) {
+  const wait = trigger && now >= trigger.at ? now - trigger.at : undefined;
+  const interval = continuing && now > continuing.at ? now - continuing.at : undefined;
+  if (phase && (wait !== undefined || interval !== undefined)) {
+    const sample: FrameSample = { phase };
+    if (wait !== undefined) sample.waitMs = wait;
+    if (interval !== undefined) sample.intervalMs = interval;
     if (frameTrace.length < 600) frameTrace.push(sample);
     else {
       frameTrace[frameHead] = sample;
       frameHead = (frameHead + 1) % frameTrace.length;
     }
   }
-  continuing = continues ? { phase, at: now } : null;
+  continuing = continues ? { phase, at: now, startedMs, drawMs: engine.lastDrawMs } : null;
   trigger = null;
 }
 function observeFrames() {
   const enabled = !disposed && state?.active && state.ready && tracing(state) && !document.hidden;
-  if (enabled) pacing ??= new FramePacing();
+  if (enabled) {
+    pacing ??= new FramePacing();
+    if (!slowFrames || !engine.onFrame) (slowFrames ??= new SlowFrames()).resume();
+  }
   if (!!engine.onFrame === !!enabled) return;
   frameSession++;
   pacing?.endBurst();
+  if (!enabled) slowFrames?.pause();
   trigger = continuing = null;
   engine.onFrame = enabled ? recordFrame : null;
 }
@@ -202,7 +209,7 @@ async function pump() {
   const trace: LayoutTrace | null = tracing(capture) ? {
     id: ++traceId, generation: capture.generation, view: capture.view,
     width: engine.W, height: engine.H, force, status: 0, outcome: 'error',
-    roundTripMs: 0, decodedMs: 0, applyMs: 0,
+    startMs: started, roundTripMs: 0, decodedMs: 0, applyMs: 0,
   } : null;
   // Serial covers generation, directory, level, size mode, language, viewport and disposal.
   const stale = () => serial !== layoutSerial || epoch !== searchEpoch;
@@ -265,6 +272,7 @@ async function pump() {
       trace.decodedMs = decoded - received;
       const applied = performance.now();
       trace.applyMs = applied - decoded;
+      if (observe) slowFrames?.layout(applied - received);
       // A callback opportunity, not a compositor presentation timestamp.
       if (observe) requestAnimationFrame(() => {
         if (!stale() && session === traceSession && frameEpoch === frameSession)
@@ -350,24 +358,20 @@ function select(ids: Set<number>, anchor?: number) {
 let hoverRequest: AbortController | null = null;
 let hoverRect: Rect | undefined;
 let hoverTimer: number | undefined;
-let tipWidth = 0;
-let tipHeight = 0;
 
 function positionTip() {
   if (tip.hidden) return;
   const { x, y } = engine.mouse;
-  tip.style.left = Math.max(0, Math.min(x + 12, innerWidth - tipWidth - 8)) + 'px';
-  tip.style.top = Math.max(0, Math.min(y + 16, innerHeight - tipHeight - 8)) + 'px';
+  // Percentages inside translate refer to the tooltip's own box. Let
+  // WebKit clamp it after layout, even when a newly loaded name wraps.
+  tip.style.transform = `translate(clamp(0px, ${x + 12}px, 100vw - 100% - 8px), ` +
+    `clamp(0px, ${y + 16}px, 100vh - 100% - 8px))`;
 }
 
 function showTip(name: string) {
   tip.textContent = name;
   tip.hidden = !name;
-  if (name) {
-    tipWidth = tip.offsetWidth;
-    tipHeight = tip.offsetHeight;
-    positionTip();
-  }
+  if (name) positionTip();
 }
 
 function clearHover() {
@@ -515,6 +519,8 @@ win.tessera={
       frameTrace.length = 0;
       frameHead = 0;
       pacing = undefined;
+      slowFrames?.pause();
+      slowFrames = undefined;
       trigger = continuing = null;
     }
     observeFrames();
@@ -567,11 +573,14 @@ win.tessera={
     // new selection/filter independently, without redrawing on rev alone.
     if (!needsLayout || overlayChanged) engine.kick();
   },
+  // The native soak test polls only bounded counters between full exports.
+  measurePacing() { return pacing?.snapshot() ?? {}; },
   measure() {
     return {
       ...metrics, layoutTrace: layoutTrace.slice(),
       frameTrace: frameTrace.slice(frameHead).concat(frameTrace.slice(0, frameHead)),
       ...(pacing && { pacing: pacing.snapshot() }),
+      ...slowFrames?.snapshot(),
       stats: { ...engine.stats }, webgl: engine.stats.gpu, width: innerWidth, height: innerHeight,
       dpr: devicePixelRatio, userAgent: navigator.userAgent,
     };

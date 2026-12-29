@@ -124,6 +124,77 @@ def animation_pacing(data):
     return result
 
 
+def motion_run(data, pacing):
+    """Keep partial measurements distinguishable from a completed foreground run."""
+    if not isinstance(data, dict) or not isinstance(pacing, dict):
+        return None
+    target, visible = data.get("seconds"), data.get("foregroundSeconds")
+    if not integer(target) or not 10 <= target <= 3600 or not number(visible):
+        return None
+    stage = data.get("stage")
+    if stage not in ("complete", "incomplete", "interrupted"):
+        return None
+    sample = {k: data[k] for k in ("changes", "manualRefreshes", "revisions", "rendererErrors",
+                                   "elapsed", "displayMaxHz", "scanMs") if integer(data.get(k))}
+    for k in ("liveUpdates", "reducedMotion"):
+        if isinstance(data.get(k), bool):
+            sample[k] = data[k]
+    sample.update(stage=stage, seconds=target, foregroundSeconds=round(visible, 3),
+                  coveragePercent=round(pacing["activeMs"] / (target * 10), 2),
+                  fullRun=(stage == "complete" and visible >= target and
+                           pacing["activeMs"] >= target * 950 and
+                           sample.get("rendererErrors") == 0 and sample.get("revisions", 0) > 0))
+    return sample
+
+
+def slow_frames(renderer, paired_layouts):
+    # rAF timestamps measure cadence. Use actual callback entry times on the
+    # renderer's monotonic clock for overlap, never Swift's unrelated epoch.
+    records = rows(renderer, "slowFrameTrace")
+    gaps = [g for g in records[-120:] if isinstance(g, dict)
+            and all(number(g.get(k)) for k in
+                    ("startMs", "endMs", "intervalMs", "previousDrawMs", "layoutWorkMs"))
+            and g["intervalMs"] > 25 and g["endMs"] >= g["startMs"]]
+    phases = Counter(g["phase"] if g.get("phase") in PHASES else "unknown" for g in gaps)
+    result = {
+        "rows": len(gaps), "skipped": len(records) - len(gaps), "byPreviousPhase": dict(phases),
+        "callbackGapMs": percentiles(g["endMs"] - g["startMs"] for g in gaps),
+        "previousDrawMs": percentiles(g["previousDrawMs"] for g in gaps),
+        "layoutWorkMs": percentiles(g["layoutWorkMs"] for g in gaps),
+        "afterHeavyDraw": sum(g["previousDrawMs"] > 1000 / 60 for g in gaps),
+        "withLayoutWork": sum(g["layoutWorkMs"] > 0 for g in gaps),
+        "withHeavyLayoutWork": sum(g["layoutWorkMs"] > 1000 / 60 for g in gaps),
+    }
+
+    def overlaps(gap, start, duration):
+        return max(gap["startMs"], start) < min(gap["endMs"], start + duration)
+
+    if isinstance(renderer.get("longTaskTrace"), list):
+        tasks = [t for t in renderer["longTaskTrace"][-120:] if isinstance(t, dict)
+                 and number(t.get("startMs")) and number(t.get("durationMs")) and t["durationMs"] > 0]
+        result["withLongTask"] = sum(
+            any(overlaps(g, t["startMs"], t["durationMs"]) for t in tasks) for g in gaps)
+
+    # One response can span several gaps and one gap can cover several requests.
+    # Count each matched request only once in the native-stage distribution.
+    touched = set()
+    matches = []
+    for web, native in paired_layouts:
+        start, duration = web.get("startMs"), web.get("roundTripMs")
+        if not number(start) or not number(duration):
+            continue
+        hits = [i for i, g in enumerate(gaps) if overlaps(g, start, duration)]
+        if hits:
+            touched.update(hits)
+            matches.append(native)
+    result["withMatchedRoundTrip"] = len(touched)
+    result["matchedRequests"] = len(matches)
+    result["nativeStagesMs"] = {
+        stage: percentiles(row[stage] for row in matches if number(row.get(stage))) for stage in STAGES
+    }
+    return result
+
+
 def summarize(data, split=None):
     renderer = data.get("renderer", data)
     if not isinstance(renderer, dict):
@@ -139,6 +210,7 @@ def summarize(data, split=None):
         if k is not None:
             unique[k] = None if k in unique else row
 
+    paired_layouts = []
     outcomes, samples, pairs = Counter(), Counter(), Counter()
     groups = defaultdict(lambda: defaultdict(list))
     for row in web:
@@ -164,6 +236,10 @@ def summarize(data, split=None):
         if not peer or web_counts[k] != 1 or not metadata(row) or metadata(row) != metadata(peer):
             continue
         pairs[group] += 1
+        # An export may contain historical layout rows. The slow-frame
+        # window belongs only to the active scan generation.
+        if "generation" not in data or (integer(data["generation"]) and data["generation"] == k[0]):
+            paired_layouts.append((row, peer))
         for field in STAGES:
             if number(peer.get(field)):
                 values[field].append(peer[field])
@@ -197,6 +273,22 @@ def summarize(data, split=None):
                 "Percentiles round up to 0.25 ms bins capped at 250 ms.")
             if not pacing["hasContinuousSecond"]:
                 result["notes"].append("No full second of continuous animation was recorded.")
+    if "motion" in renderer:
+        run = motion_run(renderer["motion"], result.get("animationPacing"))
+        if run is not None:
+            result["motion"] = run
+        if run is None or not run["fullRun"]:
+            result["notes"].append("Incomplete native motion test. Do not treat this as a full-duration run.")
+    if "slowFrameTrace" in renderer:
+        result["slowFrames"] = slow_frames(renderer, paired_layouts)
+        result["notes"].extend([
+            "slowFrames covers up to 120 recent rAF gaps above 25 ms. callbackGapMs uses actual callback starts.",
+            "layoutWorkMs times synchronous decode and apply for accepted layouts. Heavy means above 1000/60 ms.",
+            "Long tasks and matched round trips use independently bounded traces. Overlap does not establish causation.",
+            "Native stages describe whole matched requests that overlapped a gap. Categories can overlap.",
+        ])
+        if "withLongTask" not in result["slowFrames"]:
+            result["notes"].append("Long Task observations unavailable.")
     if "frameTrace" in renderer:
         result["engineFrames"] = engine_frames(rows(renderer, "frameTrace"))
         result["notes"].extend([

@@ -41,6 +41,67 @@ class SummaryTests(unittest.TestCase):
             p.update(activeMs=bad)
             self.assertNotIn("animationPacing", summarize(data))
 
+    def test_partial_native_motion_does_not_pass_as_a_full_run(self):
+        r = dict(motion=dict(stage="interrupted", seconds=1800, foregroundSeconds=120,
+                             revisions=24, rendererErrors=0, liveUpdates=True, path="private"),
+                 pacing=dict(intervals=7200, activeMs=120000, longestBurstMs=120000, windows=120,
+                             firstFps=60, lastFps=60, worstFps=60, over20ms=0, over25ms=0, over50ms=0,
+                             longestOver25ms=0, maxIntervalMs=17, p50ms=16.75, p95ms=17, p99ms=17,
+                             drawP95ms=2, drawP99ms=4))
+        self.assertFalse(summarize(r)["motion"]["fullRun"])
+        self.assertEqual(summarize(r)["motion"]["coveragePercent"], 6.67)
+        r["motion"].update(stage="complete")
+        self.assertFalse(summarize(r)["motion"]["fullRun"])
+        r["motion"].update(seconds=120)
+        self.assertTrue(summarize(r)["motion"]["fullRun"])
+        self.assertNotIn("private", json.dumps(summarize(r)))
+        r["motion"].update(stage="private")
+        self.assertNotIn("motion", summarize(r))
+
+    def test_slow_frames_correlate_only_overlapping_matched_round_trips(self):
+        # A single request spans two slow gaps. Another ends exactly at the
+        # first callback. The third overlaps but conflicts with native metadata.
+        data = export([dict(WEB, startMs=130, roundTripMs=60), dict(WEB, id=2, startMs=70),
+                       dict(WEB, id=3, startMs=212), dict(WEB, generation=7, startMs=212)],
+                      [dict(NATIVE, id=2, mainMs=90), dict(NATIVE, id=3, width=9),
+                       dict(NATIVE, generation=7), NATIVE])
+        data["renderer"]["slowFrameTrace"] = [
+            dict(phase="layout", startMs=100, endMs=160, intervalMs=35, previousDrawMs=18, layoutWorkMs=0),
+            dict(phase="hover", startMs=160, endMs=200, intervalMs=40, previousDrawMs=1, layoutWorkMs=22),
+            dict(phase="hover", startMs=210, endMs=241, intervalMs=31, previousDrawMs=2, layoutWorkMs=1),
+        ]
+        data["renderer"]["longTaskTrace"] = [
+            dict(startMs=50, durationMs=50), dict(startMs=160, durationMs=50), dict(startMs=241, durationMs=51),
+        ]
+        trace = summarize(data)["slowFrames"]
+        self.assertEqual(trace["byPreviousPhase"], {"layout": 1, "hover": 2})
+        self.assertEqual(trace["callbackGapMs"], dict(n=3, p50=40, p95=60))
+        self.assertEqual(trace["afterHeavyDraw"], 1)
+        self.assertEqual(trace["withLayoutWork"], 2)
+        self.assertEqual(trace["withHeavyLayoutWork"], 1)
+        self.assertEqual(trace["withLongTask"], 1)
+        self.assertEqual(trace["withMatchedRoundTrip"], 2)
+        self.assertEqual(trace["matchedRequests"], 1)
+        self.assertEqual(trace["nativeStagesMs"]["mainMs"], dict(n=1, p50=4, p95=4))
+
+    def test_slow_frame_validation_and_missing_long_task_observations(self):
+        data = export([WEB], [NATIVE])  # Legacy trace with no start time.
+        self.assertNotIn("slowFrames", summarize(data))
+        row = dict(phase="secret", startMs=2, endMs=37, intervalMs=35, previousDrawMs=0, layoutWorkMs=0)
+        data["renderer"]["slowFrameTrace"] = [
+            row, dict(row, intervalMs=25), dict(row, endMs=1), dict(row, startMs=True),
+            dict(row, previousDrawMs=float("nan")), dict(row, layoutWorkMs=-1), None,
+        ]
+        trace = summarize(data)["slowFrames"]
+        self.assertEqual(trace["rows"], 1)
+        self.assertEqual(trace["skipped"], 6)
+        self.assertEqual(trace["byPreviousPhase"], {"unknown": 1})
+        self.assertNotIn("withLongTask", trace)
+        self.assertEqual(trace["matchedRequests"], 0)
+        self.assertNotIn("secret", json.dumps(trace, allow_nan=False))
+        data["renderer"]["longTaskTrace"] = [None, dict(startMs=0, durationMs=float("inf"))]
+        self.assertEqual(summarize(data)["slowFrames"]["withLongTask"], 0)
+
     def test_reordered_reused_ids_and_signed_per_request_residuals(self):
         web = [dict(WEB, nextFrameMs=9), dict(WEB, generation=7, roundTripMs=6)]
         native = [dict(NATIVE, generation=7, mainMs=5), NATIVE]

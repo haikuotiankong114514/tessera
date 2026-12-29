@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 @preconcurrency import WebKit
 
@@ -25,7 +26,30 @@ private final class LayoutTask: NSObject, WKURLSchemeTask {
 }
 
 extension NativeTests {
+  @MainActor private static func testRenderReadout() {
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.showRenderStatus = true
+    var all = 0, readout = 0
+    let browser = store.objectWillChange.sink { all += 1 }
+    let local = store.renderMetrics.objectWillChange.sink { readout += 1 }
+    withExtendedLifetime((browser, local)) {
+      for n in 1...100 {
+        let sample = RenderStatus(gpu: true, frameMs: Double(n) / 10, fps: 60, rects: 400, busy: true)
+        store.renderMetrics.update(sample)
+        store.renderMetrics.update(sample)
+      }
+      assert(all == 0 && readout == 100)
+      store.generation &+= 1
+      assert(store.renderMetrics.status == nil && all == 1)
+      store.renderMetrics.update(RenderStatus(gpu: true, frameMs: 1, fps: 60, rects: 10, busy: true))
+      store.showRenderStatus = false
+      assert(store.renderMetrics.status == nil && all == 2)
+    }
+  }
+
   @MainActor static func testMapBridge(in root: URL) throws {
+    testRenderReadout()
     try testMapLevelBridge(in: root)
     let dir = root.appendingPathComponent("layout")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
