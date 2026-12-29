@@ -20,6 +20,27 @@ def export(web, native):
 
 
 class SummaryTests(unittest.TestCase):
+    def test_pacing_preserves_full_session_and_discards_unknown_fields(self):
+        data = export([], [])
+        p = data["renderer"]["pacing"] = dict(
+            intervals=9000, activeMs=150000, longestBurstMs=60000, windows=145,
+            firstFps=60, lastFps=59, worstFps=46, over20ms=80, over25ms=45, over50ms=5,
+            longestOver25ms=3, maxIntervalMs=401, p50ms=16.75, p95ms=17.5, p99ms=18,
+            drawP95ms=2, drawP99ms=4, slowAfterHeavyDraw=1, beforeMaxDrawMs=1.7, path="private")
+        result = summarize(data)["animationPacing"]
+        self.assertEqual(result["activeFps"], 60)
+        self.assertEqual(result["over25Percent"], 0.5)
+        self.assertEqual(result["slowAfterHeavyDraw"], 1)
+        self.assertEqual(result["worstFps"], 46)
+        self.assertNotIn("path", result)
+        p.update(windows=0, longestBurstMs=500)
+        brief = summarize(data)["animationPacing"]
+        self.assertFalse(brief["hasContinuousSecond"])
+        self.assertNotIn("worstFps", brief)
+        for bad in (True, 0, float("nan")):
+            p.update(activeMs=bad)
+            self.assertNotIn("animationPacing", summarize(data))
+
     def test_reordered_reused_ids_and_signed_per_request_residuals(self):
         web = [dict(WEB, nextFrameMs=9), dict(WEB, generation=7, roundTripMs=6)]
         native = [dict(NATIVE, generation=7, mainMs=5), NATIVE]

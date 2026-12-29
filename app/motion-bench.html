@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tessera · Animation test</title>
+<style>
+*{box-sizing:border-box}body{font:14px -apple-system,system-ui,sans-serif;color:#243041;background:#eef2f6;margin:0;display:grid;grid-template-rows:auto 1fr;height:100vh}
+header{padding:15px 20px 10px;display:grid;gap:8px}b{font-size:16px}output{font-variant-numeric:tabular-nums;white-space:pre-wrap}progress{width:100%;height:6px}main{position:relative;overflow:hidden}canvas{position:absolute;inset:0}
+</style>
+<header><b>Tessera · Animation test</b>
+<output>Starting the treemap…</output><progress value="0" max="1"></progress></header>
+<main><canvas id="gpu"></canvas><canvas id="map"></canvas></main>
+<script type="module" src="/src/motion-bench.ts"></script>
+</html>

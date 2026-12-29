@@ -5,6 +5,38 @@ branch adds a native SwiftUI/AppKit shell and Touch Bar. The Rust tree, layout
 format, and WebGL/Canvas renderer are shared with upstream. The WebView hosts
 only the map; it receives visible rectangles, not the file tree.
 
+## Find and inspect files
+
+Press **⌘F** to search the entire scan, even while browsing a subfolder.
+Typing during a scan queues the query until the tree is ready. Results list
+the full path and matching tiles stay bright. Double-click a file to locate
+its parent on the map, or a folder to enter it. Escape clears the query and
+restores the file list preference.
+
+| Query | Matches |
+| --- | --- |
+| `"old copy"` | Names containing that phrase |
+| `.zip .7z >500MB` | Either suffix and over 500 MiB in the selected size mode |
+| `>6mo` | Files last modified over 180 days ago |
+| `.mov >1GB >1y` | Movies over 1 GiB last modified over a year ago |
+
+Search uses binary units. `>1m` means one MiB and `>1mo` means 30 days.
+File ages use the scan's compact logarithmic scale, so cutoffs are approximate.
+Matching a folder by name counts that folder once and lights its contents.
+The **File Age** legend shows the current folder's totals. Select a band to
+combine it with search. Folder colors represent a size-weighted average.
+
+Choose a sort order above the list. Size follows the toolbar setting.
+The first sort by modification time reads file metadata for the entire
+result set. Subsequent pages reuse that order. Unknown dates sort last.
+Press **Space** with one local regular file selected in the list or map to
+toggle Quick Look. Cloud placeholders and symlinks are excluded. Use
+**⌥⌘C** to copy paths, leaving **⌘C** available for text.
+
+Settings remembers panel widths, visibility, sort order, size mode and
+coloring. Restore View Defaults leaves scan permissions untouched. Queries,
+selections and search results are kept in memory only.
+
 ## Explore small items
 
 Double-click a group of small files or folders, or right-click it and choose
@@ -80,6 +112,30 @@ items beyond that prefix. The breadcrumb bar then reports how many selected
 items are outside loaded rows. Moving these items to Trash requires confirming
 the whole selection. Permanent deletion always requires confirmation. A
 changed selection, folder or scan invalidates a pending confirmation.
+Batch removal validates selected items, excludes descendants of selected
+folders and checks each remaining target again. After partial failure, review
+the failed items left selected before retrying. A newer selection takes
+precedence. Successful Trash moves remain available for Undo.
+
+## Sustained animation test
+
+From `app`, run `npm run dev` and open
+`/motion-bench.html?seconds=180&tiles=400` on the local server. Keep the tab
+visible and its dimensions fixed. The synthetic map exercises the same painter
+and animation engine as the Mac app. It cycles through live layout transitions,
+age filters and hover every ten seconds. Add `&canvas` to force Canvas 2D.
+The benchmark is separate from the shipping bundle. It reads no files from a
+scan. Record the viewport, scale and GPU mode when comparing results.
+
+In the app, enable rendering diagnostics before the interaction and export
+afterwards. `renderer.pacing` covers the session, including older samples
+that have left the 600-entry trace. Only consecutive scheduled animation
+frames count. Background time and the gaps between animations are excluded.
+Each window ends after at least one continuous second, then starts afresh.
+Percentiles use 0.25 ms histogram bins capped at 250 ms. The maximum interval
+is exact. Compare the slowest full window, P95, P99 and runs above 25 ms
+with CPU draw cost. These measure callback cadence and command submission.
+Use Instruments to confirm presentation timing on a physical display.
 
 ## SSD scanning and measurement
 

@@ -96,6 +96,34 @@ def engine_frames(records):
     }
 
 
+def animation_pacing(data):
+    counts = ("intervals", "windows", "over20ms", "over25ms", "over50ms", "longestOver25ms")
+    times = ("activeMs", "longestBurstMs", "p50ms", "p95ms", "p99ms", "maxIntervalMs",
+             "drawP95ms", "drawP99ms", "firstFps", "lastFps", "worstFps")
+    if (not isinstance(data, dict) or not all(integer(data.get(k)) for k in counts)
+            or not all(number(data.get(k)) for k in times)):
+        return None
+    n, active = data["intervals"], data["activeMs"]
+    if (not (data["over50ms"] <= data["over25ms"] <= data["over20ms"] <= n)
+            or data["longestOver25ms"] > data["over25ms"]
+            or data["windows"] > n or not (data["p50ms"] <= data["p95ms"] <= data["p99ms"])
+            or data["longestBurstMs"] > active or (n and active < 0.001)):
+        return None
+    result = {k: data[k] for k in counts + times}
+    result["hasContinuousSecond"] = data["windows"] > 0
+    if n:
+        result["activeFps"] = round(1000 * n / active, 2)
+        result["over25Percent"] = round(100 * data["over25ms"] / n, 4)
+    if not data["windows"]:
+        for k in ("firstFps", "lastFps", "worstFps"):
+            result.pop(k)
+    if integer(data.get("slowAfterHeavyDraw")) and data["slowAfterHeavyDraw"] <= data["over25ms"]:
+        result["slowAfterHeavyDraw"] = data["slowAfterHeavyDraw"]
+    if number(data.get("beforeMaxDrawMs")):
+        result["beforeMaxDrawMs"] = data["beforeMaxDrawMs"]
+    return result
+
+
 def summarize(data, split=None):
     renderer = data.get("renderer", data)
     if not isinstance(renderer, dict):
@@ -158,6 +186,17 @@ def summarize(data, split=None):
             "nextFrameMs runs from apply completion to the next callback. No presentation timing or FPS.",
         ],
     }
+    if "pacing" in renderer:
+        pacing = animation_pacing(renderer["pacing"])
+        if pacing is None:
+            result["notes"].append("Skipped malformed session pacing data.")
+        else:
+            result["animationPacing"] = pacing
+            result["notes"].append(
+                "Session callback intervals exclude idle gaps. FPS describes callbacks, not presentation. "
+                "Percentiles round up to 0.25 ms bins capped at 250 ms.")
+            if not pacing["hasContinuousSecond"]:
+                result["notes"].append("No full second of continuous animation was recorded.")
     if "frameTrace" in renderer:
         result["engineFrames"] = engine_frames(rows(renderer, "frameTrace"))
         result["notes"].extend([
