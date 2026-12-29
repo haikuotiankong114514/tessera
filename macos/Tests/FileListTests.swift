@@ -257,13 +257,16 @@ extension NativeTests {
     _ = cell(1)
 
     // The last selected ID moves outside page one without being deleted.
+    // The visible bottom row changes but the footer stays in place.
+    let button = footer()
+    let bottom = cell(99)
     try Data(repeating: 9, count: 5000).write(to: folder.appendingPathComponent("larger"))
     try refresh()
     assert(store.entries[2].id == first.id && table.selectedRowIndexes == [2])
     assert(store.selection == [first.id, last.id])
     assert(store.selectionSnapshot.outsideList == 1)
-    let button = footer()
-    assert(button.isEnabled)
+    assert(store.entries[99].id != last.id && cell(99) === bottom)
+    assert(footer() === button && button.target === coordinator && button.isEnabled)
     // A status refresh in flight must not eat the user's Load More action.
     store.poll(core, generation: store.generation)
     assert(button.sendAction(button.action, to: button.target))
@@ -448,6 +451,16 @@ extension NativeTests {
         assert(store.entries.map(\.logical) == store.entries.map(\.logical).sorted())
       } else if mode == .modifiedAscending {
         assert(table.rowHeight > 24 && store.entries.first?.modified != nil)
+        // Move an offscreen file above the first row without changing row
+        // count or mode. Refresh the symbol, name, size and date in place.
+        let top = cell(0)
+        let file = store.entries.last { !$0.dir }!
+        let stamp = Date(timeIntervalSince1970: 1_700_000_001)
+        try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: folder.appendingPathComponent(file.name).path)
+        try refresh()
+        assert(store.entries.first?.id == file.id && cell(0) === top)
+        assert(top.toolTip == stamp.formatted(date: .abbreviated, time: .shortened))
+        assert(store.entries[table.selectedRow].id == selectedID)
       }
     }
     store.setListSort(.sizeDescending)

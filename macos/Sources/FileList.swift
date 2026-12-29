@@ -135,28 +135,44 @@ struct FileList: NSViewRepresentable {
       updating = true
       defer { updating = false }
       let hasMore = store.listHasMore && !store.isScanning
-      let moved = (!store.isSearching && view != store.view) || generation != store.generation
-        || search != store.searchID || searching != store.isSearching || sort != store.listSort
+      let contextChanged = (!store.isSearching && view != store.view) || generation != store.generation
+        || search != store.searchID || searching != store.isSearching
+      let moved = contextChanged || sort != store.listSort
       if moved || logical != store.logical || !store.showFileList { wheelMayAppend = false }
       if store.isSearching { view = store.view }
       let changed = moved || logical != store.logical || more != hasMore || rows != store.entries
       if changed {
-        let oldCount = rows.count
+        let oldRows = rows
+        let oldCount = oldRows.count
+        let oldShowDate = showDate
         let appended = !moved && logical == store.logical && more
           && store.entries.count > oldCount && store.entries.starts(with: rows)
-        moreButton?.target = nil
-        moreButton = nil
+        let sameShape = !contextChanged && logical == store.logical && more == hasMore
+          && store.entries.count == oldCount
         rows = store.entries
         logical = store.logical
         sort = store.listSort
         search = store.searchID
         searching = store.isSearching
         let height: CGFloat = searching || showDate ? 42 : 24
+        let reuse = sameShape && oldShowDate == showDate && table.rowHeight == height
+        if !reuse {
+          moreButton?.target = nil
+          moreButton = nil
+        }
         if table.rowHeight != height { table.rowHeight = height }
         more = hasMore
         view = store.view
         generation = store.generation
-        if appended {
+        if reuse {
+          // A live refresh may re-rank a whole page. Update only materialized
+          // cells, including any in flight. New rows read the new snapshot.
+          table.enumerateAvailableRowViews { rowView, row in
+            guard rows.indices.contains(row), rows[row] != oldRows[row],
+              let cell = rowView.view(atColumn: 0) as? FileCell else { return }
+            cell.configure(rows[row], logical: logical, searching: searching, showDate: showDate)
+          }
+        } else if appended {
           // Only the former Load More row changed in the existing range.
           table.noteNumberOfRowsChanged()
           table.reloadData(forRowIndexes: IndexSet(integer: oldCount), columnIndexes: [0])
@@ -337,11 +353,14 @@ private final class FileCell: NSTableCellView {
         addSubview(line)
         detail = line
       }
-      let date = entry.modified.map {
-        Date(timeIntervalSince1970: Double($0) / 1000).formatted(date: .abbreviated, time: .shortened)
-      } ?? tr("Unknown date", "时间未知")
-      let path = searching ? entry.path : nil
-      let subtitle = [path, showDate ? date : nil].compactMap { $0 }.joined(separator: " · ")
+      var subtitle = searching ? entry.path ?? "" : ""
+      if showDate {
+        let date = entry.modified.map {
+          Date(timeIntervalSince1970: Double($0) / 1000).formatted(date: .abbreviated, time: .shortened)
+        } ?? tr("Unknown date", "时间未知")
+        if !subtitle.isEmpty { subtitle += " · " }
+        subtitle += date
+      }
       detail?.stringValue = subtitle
       detail?.isHidden = false
       toolTip = subtitle
