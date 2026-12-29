@@ -36,13 +36,18 @@ describe('scan scheduling', () => {
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => callbacks.push(cb));
     try {
       const e = engine(true);
+      const observed = vi.fn();
+      e.onFrame = observed;
       e.painter.inOverlay = it => it.r.kind === Kind.Unscanned;
       e.apply(layout([{ ...rect(1, 0, 0, 50, 50), kind }]), 'instant');
       callbacks.shift()!(16);
+      expect(observed).toHaveBeenCalledWith(16, kind === Kind.Unscanned);
       expect(callbacks).toHaveLength(kind === Kind.Unscanned ? 1 : 0);
       e.apply(layout([]), 'instant');
       expect(callbacks).toHaveLength(1);
       callbacks.shift()!(32);
+      expect(observed).toHaveBeenLastCalledWith(32, false);
+      expect(observed).toHaveBeenCalledTimes(2);
       expect(callbacks).toHaveLength(0);
     } finally {
       vi.unstubAllGlobals();

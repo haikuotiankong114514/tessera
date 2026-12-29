@@ -6,11 +6,12 @@ import { encodeLayout, Kind, type Rect } from './lib/backend/codec';
 const initial = {
   generation: 1, view: 0, rev: 1, logical: false, ready: true, active: true,
   scanning: false, showStats: false, traceLayouts: false, reduced: true, selection: [] as number[],
-  scheme: 'light', accent: '#0066ff', lang: 'en',
+  scheme: 'light', accent: '#0066ff', lang: 'en', filter: undefined as number | undefined,
 };
 type Bridge = {
   update(state: typeof initial): void;
   measure(): { requests: number; layoutBytes: number; layoutTrace: { outcome: string }[];
+    frameTrace: { phase: string; intervalMs?: number; waitMs?: number }[];
     errors: string[]; stats: { rects: number } };
   dispose(): void;
 };
@@ -30,7 +31,10 @@ async function mount() {
   const webkit = { messageHandlers: { tessera: { postMessage: (value: typeof posts[number]) => posts.push(value) } } };
   const page = { webkit, setTimeout, clearTimeout, tessera: undefined as Bridge | undefined };
   vi.stubGlobal('window', page);
-  const ctx = { clearRect() {}, drawImage() {}, setTransform() {} };
+  const ctx = {
+    clearRect() {}, drawImage() {}, setTransform() {}, save() {}, restore() {}, beginPath() {},
+    rect() {}, roundRect() {}, clip() {}, fill() {}, stroke() {},
+  };
   const canvas = () => Object.assign(new EventTarget(), {
     width: 0, height: 0, style: {}, focus() {}, getContext: (type: string) => type === '2d' ? ctx : null,
   });
@@ -38,9 +42,10 @@ async function mount() {
   const message = { textContent: '' };
   const tip = { hidden: true, textContent: '', offsetWidth: 72, offsetHeight: 20, style: {} };
   const nodes = new Map<string, unknown>([['#map', map], ['#gpu', canvas()], ['#message', message], ['#tip', tip]]);
-  vi.stubGlobal('document', { documentElement: { style: {} }, createElement: canvas,
-    querySelector: (selector: string) => nodes.get(selector) });
-  vi.stubGlobal('Path2D', class {});
+  const doc = Object.assign(new EventTarget(), { hidden: false, documentElement: { style: {} },
+    createElement: canvas, querySelector: (selector: string) => nodes.get(selector) });
+  vi.stubGlobal('document', doc);
+  vi.stubGlobal('Path2D', class { rect() {} roundRect() {} });
   let frameID = 0;
   const frames = new Map<number, FrameRequestCallback>();
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
@@ -95,7 +100,7 @@ async function mount() {
     await vi.advanceTimersByTimeAsync(0);
   }
   const query = (index: number) => Object.fromEntries(calls[index].url.searchParams);
-  return { api, update, posts, calls, query, reply, resize, scale, disconnect, map, message, tip, input, draw, frames };
+  return { api, update, posts, calls, query, reply, resize, scale, disconnect, map, message, tip, input, draw, frames, doc };
 }
 
 let web: Awaited<ReturnType<typeof mount>>;
@@ -374,6 +379,103 @@ describe('macOS layout bridge', () => {
     expect(disconnect).toHaveBeenCalled();
     expect(calls).toHaveLength(1);
     expect(api.measure().requests).toBe(0);
+  });
+});
+
+describe('macOS engine frame diagnostics', () => {
+  const small = { ...tile(4, 0, 'private-name'), w: 22, h: 15, y: 32 };
+  async function tick(ms: number) {
+    await vi.advanceTimersByTimeAsync(ms);
+    web.draw(performance.now());
+  }
+
+  it('leaves diagnostics off by default and does not schedule idle callbacks when enabled', async () => {
+    const { api, update, reply, frames, input } = web;
+    update();
+    await reply(0, layout([small]));
+    await tick(16);
+    expect(api.measure().frameTrace).toEqual([]);
+    update({ showStats: true });
+    await tick(16);
+    expect(frames.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    input('pointermove', 10);
+    await tick(12);
+    expect(api.measure().frameTrace).toEqual([{ phase: 'hover', waitMs: 12 }]);
+    expect(frames.size).toBe(0);
+  });
+
+  it('separates event waits from continuous animation intervals and keeps long gaps', async () => {
+    const { api, update, reply, input, resize } = web;
+    update({ traceLayouts: true, reduced: false });
+    await reply(0, layout([small]));
+    await tick(8);
+    input('pointermove', 10);
+    await tick(6);
+    await tick(16);
+    await tick(44);
+    input('pointerdown', 10);
+    await tick(12);
+    update({ selection: [4], filter: 2 });
+    await tick(10);
+    resize(720);
+    await tick(18);
+    expect(api.measure().frameTrace).toEqual([
+      { phase: 'layout', waitMs: 8 }, { phase: 'hover', waitMs: 6 },
+      { phase: 'hover', intervalMs: 16 }, { phase: 'hover', intervalMs: 44 },
+      { phase: 'selection', waitMs: 12, intervalMs: 12 },
+      { phase: 'filter', waitMs: 10, intervalMs: 10 },
+      { phase: 'resize', waitMs: 18, intervalMs: 18 },
+    ]);
+    await reply(1, layout([]));
+  });
+
+  it.each(['native', 'document'])('does not count time across %s backgrounding', async reason => {
+    const { api, update, reply, input, doc } = web;
+    update({ traceLayouts: true, reduced: false });
+    await reply(0, layout([small]));
+    await tick(6);
+    input('pointermove', 10);
+    await tick(10);
+    const before = api.measure().frameTrace;
+    if (reason === 'native') update({ active: false });
+    else { doc.hidden = true; doc.dispatchEvent(new Event('visibilitychange')); }
+    await tick(1000);
+    if (reason === 'native') update({ active: true });
+    else { doc.hidden = false; doc.dispatchEvent(new Event('visibilitychange')); }
+    input('pointerdown', 10);
+    await tick(8);
+    expect(api.measure().frameTrace).toEqual([...before, { phase: 'selection', waitMs: 8 }]);
+    if (reason === 'native') await reply(1, null, 204);
+  });
+
+  it('bounds the sample window, clears on opt-out or rescan and ignores late callbacks', async () => {
+    const { api, update, reply, draw, input, frames } = web;
+    update({ traceLayouts: true });
+    await reply(0, layout([]));
+    draw(2);
+    for (let i = 1; i <= 601; i++) {
+      input('pointerdown', 10);
+      draw(i + 2);
+    }
+    const samples = api.measure().frameTrace;
+    expect(samples).toHaveLength(600);
+    expect(samples[0]).toEqual({ phase: 'selection', waitMs: 4 });
+    expect(frames.size).toBe(0);
+    input('pointerdown', 10);
+    update({ traceLayouts: false });
+    update({ traceLayouts: true });
+    draw(604);
+    expect(api.measure().frameTrace).toEqual([]);
+    input('pointerdown', 10);
+    draw(605);
+    expect(api.measure().frameTrace).toHaveLength(1);
+    update({ generation: 10 });
+    expect(api.measure().frameTrace).toEqual([]);
+    await reply(1, layout([]));
+    api.dispose();
+    draw(606);
+    expect(api.measure().frameTrace).toEqual([]);
   });
 });
 

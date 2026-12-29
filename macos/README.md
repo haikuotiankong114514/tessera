@@ -14,8 +14,6 @@ compiler and Node 24. From the repository root:
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 macos/build.sh --universal
 macos/test.sh
-macos/test-panels.sh
-python3 -B macos/Tests/test_layout_summary.py
 macos/test-renderer.sh
 ```
 
@@ -30,7 +28,8 @@ bridge and exercises the native list in a hidden AppKit window, with synthetic
 files and injected volume results. Tests cover selection across live changes,
 paging, size modes, navigation, removal, and stale requests. It also runs
 the layout scheme handler with a real Rust scan and an in-process substitute
-for the receiving WebKit task. The separate panel suite checks resizing at
+for the receiving WebKit task. The full command also runs `macos/test-panels.sh` and
+`python3 -B macos/Tests/test_layout_summary.py`. The panel suite checks resizing at
 900 × 560 and 1430 × 830, focus, page restoration and table release with a
 placeholder map. Neither test exercises Finder, Trash or display timing.
 Run `npm run check && npm test` in `app` to test the renderer adapter with
@@ -46,8 +45,13 @@ The default test command still requires both system integrations.
 
 ### File list and selection
 
-The file list loads 100 rows at a time. Closing it drops the row views and
-reopening restores the loaded prefix. A live reordering can move selected
+The file list loads 100 rows at a time. Scrolling down to the last eight
+loaded items or moving down with the keyboard requests the next page. Each
+trackpad gesture, including inertia, can trigger one request. Load More
+remains available. Resizing and programmatic scrolling never start a page.
+The breadcrumb bar reports loaded and total items. Retry repeats a failed
+page without losing rows already loaded. Closing the list drops row views.
+Reopening restores the loaded prefix. A live reordering can move selected
 items beyond that prefix. The breadcrumb bar then reports how many selected
 items are outside loaded rows. Moving these items to Trash requires confirming
 the whole selection. Permanent deletion always requires confirmation. A
@@ -110,6 +114,13 @@ Older exports contain aggregate successful round trips only.
 | `roundTripMs` | Browser request start through body receipt, or response headers for 204 |
 | `decodedMs`, `applyMs` | Decoding then applying the layout to the engine |
 | `nextFrameMs` | From applying the layout to an animation frame callback, when available |
+
+The summary also groups up to 600 observed engine draws by the first
+trigger for a frame (hover, selection, filter, resize or layout). `waitMs`
+runs from that trigger to the animation callback timestamp. `intervalMs`
+is only recorded while the engine schedules continued animation. Intervals
+do not bridge inactive or hidden periods. `over25ms` counts samples longer
+than 25 ms. The observer never keeps an idle drawing loop awake.
 
 The per-request remainder `unattributedMs` includes unmeasured scheduling and
 transport, plus clock precision effects. It can be negative. A callback does

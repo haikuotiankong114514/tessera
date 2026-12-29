@@ -41,6 +41,44 @@ const layoutTrace: LayoutTrace[] = [];
 let traceId = 0;
 let traceSession = 0;
 function tracing(s: State) { return s.showStats || !!s.traceLayouts; }
+
+// Observe frames the engine already draws. A new burst has no interval back
+// to the previous one, even if the user was idle for only a few milliseconds.
+type Phase = 'resize' | 'hover' | 'selection' | 'filter' | 'layout';
+type FrameMark = { phase: Phase; at: number };
+type FrameSample = { phase: Phase; waitMs?: number; intervalMs?: number };
+const frameTrace: FrameSample[] = [];
+let frameSession = 0;
+let trigger: FrameMark | null = null;
+let continuing: FrameMark | null = null;
+
+function markFrame(phase: Phase) {
+  // Several events can request the same frame. Keep its first trigger.
+  if (engine.onFrame && !trigger) trigger = { phase, at: performance.now() };
+}
+function recordFrame(now: number, continues: boolean) {
+  const phase = trigger?.phase ?? continuing?.phase;
+  if (!phase) return;
+  const sample: FrameSample = { phase };
+  // WebKit can assign a frame timestamp earlier than a same-frame event.
+  if (trigger && now >= trigger.at) sample.waitMs = now - trigger.at;
+  if (continuing && now > continuing.at) sample.intervalMs = now - continuing.at;
+  if (sample.waitMs !== undefined || sample.intervalMs !== undefined) {
+    if (frameTrace.length >= 600) frameTrace.shift();
+    frameTrace.push(sample);
+  }
+  continuing = continues ? { phase, at: now } : null;
+  trigger = null;
+}
+function observeFrames() {
+  const enabled = !disposed && state?.active && state.ready && tracing(state) && !document.hidden;
+  if (!!engine.onFrame === !!enabled) return;
+  frameSession++;
+  trigger = continuing = null;
+  engine.onFrame = enabled ? recordFrame : null;
+}
+document.addEventListener('visibilitychange', observeFrames);
+
 function post(action: string, extra: object = {}) {
   if (!disposed) win.webkit?.messageHandlers.tessera.postMessage({
     action, generation: state?.generation ?? 0, ...(state && { view: state.view, logical: state.logical }), ...extra,
@@ -74,6 +112,7 @@ async function pump() {
   inFlight = true;
   const capture = state;
   const session = traceSession;
+  const frameEpoch = frameSession;
   const serial = layoutSerial;
   const force = appliedSerial !== serial;
   const started = performance.now();
@@ -104,6 +143,8 @@ async function pump() {
     const received = performance.now();
     const layout = decodeLayout(bytes);
     const decoded = performance.now();
+    const observe = trace && session === traceSession && frameEpoch === frameSession && engine.onFrame;
+    if (observe) markFrame('layout');
     engine.apply(layout, kind);
     if (trace) {
       trace.roundTripMs = received - started;
@@ -111,8 +152,9 @@ async function pump() {
       const applied = performance.now();
       trace.applyMs = applied - decoded;
       // A callback opportunity, not a compositor presentation timestamp.
-      requestAnimationFrame(() => {
-        if (!stale() && session === traceSession) trace.nextFrameMs = performance.now() - applied;
+      if (observe) requestAnimationFrame(() => {
+        if (!stale() && session === traceSession && frameEpoch === frameSession)
+          trace.nextFrameMs = performance.now() - applied;
       });
       trace.outcome = 'applied';
     }
@@ -153,6 +195,7 @@ async function pump() {
 function resize() {
   if (disposed) return;
   if (engine.resize(innerWidth, innerHeight, devicePixelRatio)) {
+    markFrame('resize');
     layoutSerial++;
     clearHover();
     request('instant');
@@ -175,6 +218,7 @@ function select(ids: Set<number>, anchor?: number) {
   host.sel = ids;
   if (!ids.size) lastSelected = null;
   else if (anchor !== undefined) lastSelected = anchor;
+  markFrame('selection');
   engine.kick();
   post('select', { ids: [...ids] });
 }
@@ -218,6 +262,7 @@ function syncHover() {
   }
   clearHover();
   host.hoverId = id;
+  markFrame('hover');
   engine.kick();
   if (!hit || !state) return;
   const rect = hit.r;
@@ -255,6 +300,7 @@ canvas.addEventListener('pointermove', event => {
 canvas.addEventListener('pointerleave', () => {
   if (disposed) return;
   engine.mouse.in = false;
+  if (host.hoverId !== null) markFrame('hover');
   clearHover();
   engine.kick();
 });
@@ -325,6 +371,15 @@ win.tessera={
     if (old?.generation !== next.generation || (old && tracing(old) && !tracing(next))) {
       traceSession++;
       layoutTrace.length = 0;
+      frameTrace.length = 0;
+      trigger = continuing = null;
+    }
+    observeFrames();
+    if (engine.onFrame && old && old.generation === next.generation) {
+      if (old.filter !== next.filter) markFrame('filter');
+      else if (old.selection.length !== next.selection.length || next.selection.some(id => !host.sel.has(id))) {
+        markFrame('selection');
+      }
     }
     if (!next.active || !next.ready) clearHover();
     host.scanning = next.scanning && next.active;
@@ -349,9 +404,17 @@ win.tessera={
       request(changed ? 'instant' : 'live');
     } else engine.kick();
   },
-  measure(){return { ...metrics, layoutTrace: layoutTrace.slice(), stats: {...engine.stats}, webgl:engine.stats.gpu, width:innerWidth,height:innerHeight,dpr:devicePixelRatio,userAgent:navigator.userAgent };},
+  measure() {
+    return {
+      ...metrics, layoutTrace: layoutTrace.slice(), frameTrace: frameTrace.slice(),
+      stats: { ...engine.stats }, webgl: engine.stats.gpu, width: innerWidth, height: innerHeight,
+      dpr: devicePixelRatio, userAgent: navigator.userAgent,
+    };
+  },
   dispose() {
     disposed = true;
+    document.removeEventListener('visibilitychange', observeFrames);
+    observeFrames();
     layoutSerial++;
     window.clearTimeout(retryTimer);
     clearHover();

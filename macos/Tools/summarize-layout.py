@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 STAGES = ("queueMs", "rustMs", "copyMs", "mainMs", "finishMs")
+PHASES = ("resize", "hover", "selection", "filter", "layout")
 LIMIT = 2**53 - 1  # JavaScript safe integer range
 
 
@@ -67,6 +68,32 @@ def group_label(row, split):
     elif split == "size" and dimensions(row):
         value = f'{row["width"]}x{row["height"]}'
     return f"{label} {split}={value}"
+
+
+def engine_frames(records):
+    # The phase is the first trigger for a frame, inherited during animation.
+    # Allow only known labels; never include strings taken from arbitrary input.
+    buckets = defaultdict(lambda: defaultdict(list))
+    used = 0
+    for row in records:
+        if not isinstance(row, dict) or row.get("phase") not in PHASES:
+            continue
+        wait, gap = row.get("waitMs"), row.get("intervalMs")
+        if number(wait):
+            buckets[row["phase"]]["waitMs"].append(wait)
+        if number(gap) and gap > 0:
+            buckets[row["phase"]]["intervalMs"].append(gap)
+        if number(wait) or (number(gap) and gap > 0):
+            used += 1
+
+    def distribution(xs):
+        return {**percentiles(xs), "max": round(max(xs), 4), "over25ms": sum(x > 25 for x in xs)}
+
+    return {
+        "rows": used, "skipped": len(records) - used,
+        "byPhase": {phase: {field: distribution(xs) for field, xs in metrics.items()}
+                    for phase, metrics in buckets.items()},
+    }
 
 
 def summarize(data, split=None):
@@ -131,7 +158,14 @@ def summarize(data, split=None):
             "nextFrameMs runs from apply completion to the next callback. No presentation timing or FPS.",
         ],
     }
-    if not web:
+    if "frameTrace" in renderer:
+        result["engineFrames"] = engine_frames(rows(renderer, "frameTrace"))
+        result["notes"].extend([
+            "waitMs runs from a frame's first tracked trigger to its animation callback timestamp.",
+            "intervalMs compares adjacent callbacks only when the engine scheduled a continuation.",
+            "over25ms is a count above 25 ms, not a count of dropped frames.",
+        ])
+    if not web and "roundTripMs" in renderer:
         result["legacyRoundTripMs"] = percentiles(x for x in rows(renderer, "roundTripMs") if number(x))
         result["notes"].append("No renderer trace. Aggregate round trips cannot be paired or split by status.")
     return result

@@ -17,4 +17,6 @@ xcrun swiftc -parse-as-library -swift-version 5 -Onone -import-objc-header macos
   -framework Security -framework SystemConfiguration -liconv -o macos/build/native-tests
 if [[ ${1:-} == --list-only || ${1:-} == --local-only ]]; then exec macos/build/native-tests "$1"; fi
 macos/build/native-tests
+TESSERA_PANEL_LIB="$ROOT/target/release" macos/test-panels.sh
+python3 -B macos/Tests/test_layout_summary.py
 (cd app && npm run check && npm test)

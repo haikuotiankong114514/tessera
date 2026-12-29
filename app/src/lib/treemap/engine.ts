@@ -229,6 +229,8 @@ export class TreemapEngine {
   readonly mouse = { x: -1, y: -1, in: false, moved: false };
   readonly stats: EngineStats = { rects: 0, fps: 0, frameMs: 0, busy: false, gpu: false };
   onStats: ((s: EngineStats) => void) | null = null;
+  /** Optional observation of actual engine draws. Never schedules a frame. */
+  onFrame: ((now: number, continues: boolean) => void) | null = null;
   private ctx: CanvasRenderingContext2D;
   /** folders, header bands and tiles, on a WebGL canvas under the 2D one; null draws them in 2D */
   private gpu: BoxBatch | null = null;
@@ -531,6 +533,7 @@ export class TreemapEngine {
       this.statsAt = now;
       this.onStats?.(this.stats);
     }
+    this.onFrame?.(now, going);
   };
 
   /**

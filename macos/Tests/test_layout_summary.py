@@ -70,7 +70,36 @@ class SummaryTests(unittest.TestCase):
             result = summarize(data)
             self.assertEqual(result["legacyRoundTripMs"], {"n": 20, "p50": 10.5, "p95": 19})
             self.assertEqual(result["matched"], 0)
+            self.assertNotIn("engineFrames", result)
             self.assertNotIn("secret", json.dumps(result))
+
+    def test_engine_intervals_exclude_idle_waits_and_preserve_long_gaps(self):
+        data = export([WEB], [NATIVE])
+        data["renderer"]["frameTrace"] = [
+            dict(phase="hover", waitMs=50), dict(phase="hover", intervalMs=25),
+            dict(phase="hover", intervalMs=31, waitMs=0), dict(phase="resize", waitMs=12),
+            dict(phase="layout", intervalMs=16), dict(phase="filter", intervalMs=8),
+            dict(phase="selection", waitMs=3),
+        ]
+        summary = summarize(data, "size")
+        self.assertEqual(summary["matched"], 1)
+        counts = summary["engineFrames"]
+        self.assertEqual(counts["rows"], 7)
+        self.assertEqual(counts["skipped"], 0)
+        hover = counts["byPhase"]["hover"]
+        self.assertEqual(hover["intervalMs"], dict(n=2, p50=28, p95=31, max=31, over25ms=1))
+        self.assertEqual(hover["waitMs"], dict(n=2, p50=25, p95=50, max=50, over25ms=1))
+        self.assertNotIn("intervalMs", counts["byPhase"]["resize"])
+
+    def test_ignores_unknown_phases_and_invalid_frame_values(self):
+        summary = summarize({"renderer": {"frameTrace": [
+            {"phase": "/secret/path", "waitMs": 1}, None, {"phase": ["secret"]},
+            {"phase": "layout", "waitMs": True, "intervalMs": float("inf")},
+            {"phase": "hover", "intervalMs": 0}, {"phase": "resize", "waitMs": -1},
+        ]}})
+        self.assertEqual(summary["engineFrames"], dict(rows=0, skipped=6, byPhase={}))
+        self.assertNotIn("secret", json.dumps(summary, allow_nan=False))
+        self.assertNotIn("legacyRoundTripMs", summary)
 
     def test_cli_does_not_echo_missing_filename(self):
         run = subprocess.run([sys.executable, "-B", str(TOOL), str(TOOL / "sensitive.json")],
