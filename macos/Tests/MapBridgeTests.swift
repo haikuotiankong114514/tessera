@@ -36,6 +36,11 @@ extension NativeTests {
     try wait { store.status.done }
     store.monitor?.stop()
     let coordinator = Treemap.Coordinator(store)
+    let previousNotice = store.notice
+    store.notice = nil
+    coordinator.chooseExport()
+    assert(store.notice != nil, "do not silently drop exports while the map is unavailable")
+    store.notice = previousNotice
     let generation = store.generation
     func send(_ id: Int, force: Bool, width: String = "800") -> LayoutTask {
       let task = LayoutTask(

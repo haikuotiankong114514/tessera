@@ -94,7 +94,10 @@ struct Treemap: NSViewRepresentable {
     }
 
     func chooseExport() {
-      guard store.showRenderStatus, let window = web?.window else { return }
+      guard store.showRenderStatus, store.webReady, let window = web?.window else {
+        store.notice = tr("The map is not ready. Try exporting again.", "树图尚未就绪，请稍后重新导出。")
+        return
+      }
       let save = NSSavePanel()
       save.allowedContentTypes = [.json]
       save.nameFieldStringValue = "Tessera-Rendering.json"
@@ -110,7 +113,10 @@ struct Treemap: NSViewRepresentable {
     }
 
     private func export(to url: URL, interactive: Bool) {
-      guard store.webReady, let web else { return }
+      guard store.webReady, let web else {
+        store.notice = tr("Rendering metrics unavailable.", "暂时无法获取渲染数据。")
+        return
+      }
       let session = diagnostics.session
       let generation = store.generation
       web.callAsyncJavaScript(
@@ -163,7 +169,13 @@ struct Treemap: NSViewRepresentable {
           store.renderStatus = try? JSONDecoder().decode(RenderStatus.self, from: data)
         }
       case "select":
-        store.select((body["ids"] as? [NSNumber] ?? []).prefix(100_000).map(\.uint32Value))
+        guard let ids = body["ids"] as? [NSNumber], ids.count <= 100_000 else {
+          store.notice = tr("Map selection rejected. Selection unchanged.", "无法接收树图选区，原选区已保留。")
+          updates = MapUpdates()
+          update()
+          return
+        }
+        store.select(ids.map(\.uint32Value))
       case "navigate": if let id = (body["id"] as? NSNumber)?.uint32Value { store.navigate(id) }
       case "context": showContextMenu()
       case "error": store.notice = body["message"] as? String

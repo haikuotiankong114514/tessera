@@ -206,6 +206,38 @@ describe('macOS layout bridge', () => {
     expect(api.measure()).toMatchObject({ requests: 1, layoutBytes: bytes.byteLength, stats: { rects: 1 } });
   });
 
+  it('retries a failed forced request once and restores interaction on success', async () => {
+    const { update, reply, input, calls, posts, query } = web;
+    update();
+    await reply(0, null, 503);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(query(1).force).toBe('true');
+    await reply(1, layout([folder]));
+    input('pointerdown', 250);
+    expect(posts.at(-1)).toMatchObject({ action: 'select', ids: [3] });
+    update({ view: 7 });
+    await reply(2, null, 500);
+    await vi.advanceTimersByTimeAsync(250);
+    await reply(3, null, 500);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toHaveLength(4);
+  });
+
+  it('cancels a delayed retry on newer geometry or disposal', async () => {
+    const { update, reply, resize, calls, api } = web;
+    update();
+    await reply(0, null, 500);
+    resize(801);
+    await vi.advanceTimersByTimeAsync(500);
+    await reply(1, null, 500);
+    expect(calls).toHaveLength(2);
+    api.dispose();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(calls).toHaveLength(2);
+  });
+
   it('sends statistics only while diagnostics are enabled, including an immediate snapshot', async () => {
     const { update, posts, reply, draw, calls } = web;
     update();
@@ -402,6 +434,18 @@ describe('macOS map interaction', () => {
       { action: 'select', ids: [3] }, { action: 'navigate', id: 31 }, { action: 'navigate', id: 31 },
       { action: 'select', ids: [] },
     ]);
+  });
+
+  it('keeps the whole selection if a command toggle would exceed the bridge limit', async () => {
+    const { update, reply, input, posts } = web;
+    update({ selection: Array.from({ length: 100_000 }, (_, i) => i + 4), lang: 'zh-CN' });
+    await reply(0, layout([folder, tile(4, 0)]));
+    input('pointerdown', 250, { metaKey: true });
+    expect(posts.at(-1)).toMatchObject({ action: 'error', message: expect.stringContaining('100,000') });
+    expect(posts.some(p => p.action === 'select')).toBe(false);
+    input('pointerdown', 50, { metaKey: true });
+    expect(posts.at(-1)?.ids).toHaveLength(99_999);
+    expect(posts.at(-1)?.ids?.at(-1)).toBe(100_003);
   });
 
   it('replaces a large list selection and clears the Shift anchor on Escape', async () => {

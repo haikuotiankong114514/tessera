@@ -49,7 +49,13 @@ function post(action: string, extra: object = {}) {
 function interactive() {
   return !disposed && state?.ready && state.active && appliedSerial === layoutSerial;
 }
-function request(kind: MotionKind = 'update') { pending = kind; if (!inFlight) void pump(); }
+let retriedSerial = -1;
+let retryTimer: number | undefined;
+function request(kind: MotionKind = 'update') {
+  window.clearTimeout(retryTimer);
+  pending = kind;
+  if (!inFlight) void pump();
+}
 // A finished scan can return 204 when its last layout is still empty.
 function updateMessage() {
   if (!state || engine.stats.rects > 0) {
@@ -125,6 +131,14 @@ async function pump() {
     if (metrics.errors.length >= 100) metrics.errors.shift();
     metrics.errors.push(text);
     post('error', { message: text });
+    // A failed first request has no usable geometry. Retry once on a quiet
+    // viewport. Navigation, resizing or another request supersedes this timer.
+    if (force && !pending && retriedSerial !== serial && state.active && state.ready) {
+      retriedSerial = serial;
+      retryTimer = window.setTimeout(() => {
+        if (!stale() && state?.active && state.ready && appliedSerial !== serial) request('instant');
+      }, 250);
+    }
   } finally {
     if (trace && !disposed && session === traceSession) {
       if (stale()) trace.outcome = 'stale';
@@ -149,9 +163,18 @@ observer.observe(document.documentElement);
 function watchScale() {
   matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => { if (!disposed) { resize(); watchScale(); } }, { once: true });
 }
-function select(ids: Set<number>) {
+function select(ids: Set<number>, anchor?: number) {
+  // The native bridge limits map-originated changes. Never send a prefix of
+  // an existing large selection as if it were the whole selection.
+  if (ids.size > 100_000) {
+    post('error', { message: state?.lang === 'zh-CN'
+      ? '树图最多可回传 100,000 项，原选区已保留。请在文件列表中调整。'
+      : 'The map can send up to 100,000 items. Selection unchanged. Adjust it in the file list.' });
+    return;
+  }
   host.sel = ids;
   if (!ids.size) lastSelected = null;
+  else if (anchor !== undefined) lastSelected = anchor;
   engine.kick();
   post('select', { ids: [...ids] });
 }
@@ -254,8 +277,7 @@ canvas.addEventListener('pointerdown', event => {
     } else ids.add(hit.id);
   } else if (ids.has(hit.id)) ids.delete(hit.id);
   else ids.add(hit.id);
-  lastSelected = hit.id;
-  select(ids);
+  select(ids, hit.id);
 });
 canvas.addEventListener('dblclick', event => {
   if (!interactive()) return;
@@ -328,7 +350,14 @@ win.tessera={
     } else engine.kick();
   },
   measure(){return { ...metrics, layoutTrace: layoutTrace.slice(), stats: {...engine.stats}, webgl:engine.stats.gpu, width:innerWidth,height:innerHeight,dpr:devicePixelRatio,userAgent:navigator.userAgent };},
-  dispose(){disposed=true;layoutSerial++;clearHover();observer.disconnect();engine.destroy();},
+  dispose() {
+    disposed = true;
+    layoutSerial++;
+    window.clearTimeout(retryTimer);
+    clearHover();
+    observer.disconnect();
+    engine.destroy();
+  },
 };
 engine.onStats = stats => {
   if (state?.showStats) post('render-status', { stats: { ...stats } });
