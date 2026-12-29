@@ -4,12 +4,14 @@ A macOS disk space analyzer based on [Tessera by 4zuma](https://github.com/4zuma
 
 ## Try the developer build
 
-Tessera targets **macOS 14 or later** on **Apple Silicon and Intel**. [Download the v0.1.1 Universal DMG](https://github.com/haikuotiankong114514/tessera/releases/download/Mac-v0.1.1/Tessera-for-Mac-0.1.1.dmg), or browse [macOS builds](https://github.com/haikuotiankong114514/tessera/releases) for other releases. This is an early-access developer build with ad hoc signing. Developer ID signing, notarization, and foreground acceptance are pending for a public beta.
+Tessera targets **macOS 14 or later** on **Apple Silicon and Intel**. [Download the v0.2.0 Universal DMG](https://github.com/haikuotiankong114514/tessera/releases/download/Mac-v0.2.0/Tessera-for-Mac-0.2.0.dmg), or browse [macOS builds](https://github.com/haikuotiankong114514/tessera/releases) for other releases. This is an early-access developer build with ad hoc signing. Developer ID signing, notarization, and foreground acceptance are pending for a public beta.
 
 ## Using Tessera
 
 - Set up scan and cleanup permissions before the first scan. Request access to common folders and mounted volumes in order, add other folders, or enable Full Disk Access in System Settings. Choose whether to authorize Finder for Empty Trash on the same page.
-- Choose a disk in the sidebar or press `⌘O` to scan a folder. Double-click a folder tile to drill down, or use the file list to browse by size.
+- Choose a disk in the sidebar or press `⌘O` to scan a folder. Double-click a folder or a group of small items to explore it. Use Back to return to the previous level.
+- Press `⌘F` to search the whole scan. For example, `.mov >1GB >1y` finds movies larger than 1 GiB last modified over a year ago. Choose **File Age** to filter by age on the map.
+- Sort the list by size, name or modification time. Select a single local file and press **Space** for Quick Look.
 - Toggle between **Allocated** and **Logical** size and inspect a file's details or show it in Finder. APFS clones, snapshots, shared space, and unreadable directories can make scan totals differ from volume usage.
 - Press `⌘Delete` to move the selection to Trash and `⌘Z` to undo the move during the current scan. Scan and Cleanup Permissions is available from the Help menu.
 - Switching back within 30 seconds can reuse one completed scan, while its watcher reconciles small changes. Manual Rescan always starts fresh.

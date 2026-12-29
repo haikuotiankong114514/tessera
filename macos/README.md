@@ -306,6 +306,14 @@ headless smoke test alone.
 macos/package.sh /tmp/Tessera-macOS-developer.dmg
 ```
 
+If the build environment cannot attach disk images, append `--no-mount` to
+the developer command. This creates an HFS+ image, compresses it and verifies
+its checksum. Use a new output filename. This mode is for local ad hoc builds.
+
+By default, Universal builds remap the checkout and Cargo home paths in Rust
+messages and strip the linker's debug map before signing. If you supply
+`RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`, include your own path remaps.
+
 For a public beta, first acquire a Developer ID Application identity and set up
 a `notarytool` Keychain profile. Build Universal, verify the app on both target
 architectures, and run:
@@ -318,5 +326,5 @@ macos/package.sh /tmp/Tessera-macOS-beta.dmg --notarize
 
 The script signs with Hardened Runtime, notarizes and staples the app and DMG,
 and prints the SHA-256. Test installation on a clean Mac before creating a GitHub
-pre-release tagged `macos-v0.1.0-beta.1`. No signing secrets are kept in this repo.
+pre-release for the beta. No signing secrets are kept in this repo.
 The public beta must wait for signing credentials and foreground acceptance.

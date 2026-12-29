@@ -2,13 +2,19 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 APP="$ROOT/macos/build/Tessera for Mac.app"
-if [[ $# -lt 1 || $# -gt 2 ]]; then echo 'Usage: macos/package.sh OUTPUT.dmg [--notarize]' >&2; exit 2; fi
+if [[ $# -lt 1 || $# -gt 2 ]]; then echo 'Usage: macos/package.sh OUTPUT.dmg [--notarize|--no-mount]' >&2; exit 2; fi
 OUTPUT=$1
 MODE=${2:-local}
-[[ $MODE == local || $MODE == --notarize ]] || { echo 'Invalid packaging mode' >&2; exit 2; }
+[[ $MODE == local || $MODE == --notarize || $MODE == --no-mount ]] || { echo 'Invalid packaging mode' >&2; exit 2; }
+if [[ $MODE == --no-mount ]]; then
+  [[ $OUTPUT == *.dmg ]] || { echo 'Expected a .dmg output path' >&2; exit 2; }
+  [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || { echo "Output already exists: $OUTPUT" >&2; exit 1; }
+fi
 [[ -d "$APP" ]] || { echo 'Build with macos/build.sh --universal first' >&2; exit 1; }
-STAGE=$(mktemp -d "${TMPDIR:-/tmp}/tessera-package.XXXXXXXX")
-trap 'rm -rf -- "$STAGE"' EXIT
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/tessera-package.XXXXXXXX")
+trap 'rm -rf -- "$WORK"' EXIT
+STAGE="$WORK/stage"
+mkdir "$STAGE"
 STAGED_APP="$STAGE/Tessera for Mac.app"
 ditto "$APP" "$STAGED_APP"
 if [[ $MODE == --notarize ]]; then
@@ -26,7 +32,13 @@ if [[ $MODE == --notarize ]]; then
   spctl --assess --type execute --verbose=2 "$STAGED_APP"
 fi
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -srcfolder "$STAGE" -volname 'Tessera for Mac' -format UDZO "$OUTPUT"
+if [[ $MODE == --no-mount ]]; then
+  hdiutil makehybrid -hfs -hfs-volume-name 'Tessera for Mac' -o "$WORK/raw.dmg" "$STAGE"
+  hdiutil convert "$WORK/raw.dmg" -format UDZO -o "$OUTPUT"
+  hdiutil verify "$OUTPUT"
+else
+  hdiutil create -srcfolder "$STAGE" -volname 'Tessera for Mac' -format UDZO "$OUTPUT"
+fi
 if [[ $MODE == --notarize ]]; then
   codesign --sign "$TESSERA_SIGN_IDENTITY" --timestamp "$OUTPUT"
   xcrun notarytool submit "$OUTPUT" --keychain-profile "$TESSERA_NOTARY_PROFILE" --wait

@@ -8,6 +8,11 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 cd "$ROOT"
 if [[ ${1:-} == --universal ]]; then
   ARCHS=(arm64 x86_64)
+  # Keep paths embedded in Rust panic messages independent of the build machine.
+  # Preserve explicit toolchain flags, including those supplied by CI.
+  if [[ -z ${CARGO_ENCODED_RUSTFLAGS+x} && -z ${RUSTFLAGS+x} ]]; then
+    export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"$'\x1f'"--remap-path-prefix=$ROOT=/tessera"
+  fi
 else
   ARCHS=("$(uname -m)")
 fi
@@ -24,6 +29,8 @@ for ARCH in "${ARCHS[@]}"; do
 done
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 if [[ ${#ARCHS[@]} == 2 ]]; then lipo -create "$BUILD/tessera-arm64" "$BUILD/tessera-x86_64" -output "$APP/Contents/MacOS/Tessera"; else cp "$BUILD/tessera-${ARCHS[0]}" "$APP/Contents/MacOS/Tessera"; fi
+# The linker also records absolute archive paths in the debug map.
+if [[ ${#ARCHS[@]} == 2 ]]; then xcrun strip -S "$APP/Contents/MacOS/Tessera"; fi
 # Replace generated resources so obsolete hashed bundles never ship.
 rm -rf -- "$APP/Contents/Resources/web"
 cp -R "$BUILD/web" "$APP/Contents/Resources/"
