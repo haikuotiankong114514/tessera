@@ -52,10 +52,28 @@ extension NativeTests {
       layout()
       let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as! NSTableCellView
       let item = store.entries[row]
-      assert(cell.textField?.stringValue == item.name && cell.imageView?.image != nil)
+      assert(cell.textField?.stringValue == item.name)
+      let kind = item.dir ? tr("Folder", "文件夹") : tr("File", "文件")
+      let icon = cell.subviews.first { $0.accessibilityRole() == .image }
+      assert(icon?.accessibilityLabel() == kind)
       let size = sizeText(store.logical ? item.logical : item.disk)
       assert(cell.subviews.compactMap { ($0 as? NSTextField)?.stringValue }.contains(size))
       return cell
+    }
+    func symbol(_ row: Int) -> Data {
+      let view = cell(row).subviews.first { $0.accessibilityRole() == .image }!
+      let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 64, bitsPerPixel: 32)!
+      NSGraphicsContext.saveGraphicsState()
+      defer { NSGraphicsContext.restoreGraphicsState() }
+      NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+      NSColor.clear.setFill()
+      NSRect(x: 0, y: 0, width: 16, height: 16).fill(using: .copy)
+      view.draw(view.bounds)
+      let pixels = Data(bytes: bitmap.bitmapData!, count: 16 * 64)
+      assert(pixels.contains { $0 != 0 }, "missing file symbol")
+      return pixels
     }
     func footer() -> NSButton {
       let row = store.entries.count
@@ -84,7 +102,11 @@ extension NativeTests {
     assert(store.selection == [first.id, last.id])
     table.selectRowIndexes([100], byExtendingSelection: false)
     assert(store.selection == [first.id, last.id] && table.selectedRowIndexes == [1, 99])
-    _ = cell(1)
+    for style in [NSAppearance.Name.aqua, .darkAqua] {
+      NSAppearance(named: style)!.performAsCurrentDrawingAppearance {
+        assert(symbol(0) != symbol(1), "folder and file symbols should differ")
+      }
+    }
     _ = cell(99)
     _ = cell(1)
 

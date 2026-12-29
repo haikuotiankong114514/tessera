@@ -165,21 +165,50 @@ struct FileList: NSViewRepresentable {
   }
 }
 
+/// Draw a shared symbol directly to avoid initializing NSImageView on the
+/// first row. Preserve its separate image role and localized description.
+private final class FileIcon: NSView {
+  var image: NSImage? {
+    didSet {
+      setAccessibilityLabel(image?.accessibilityDescription)
+      needsDisplay = true
+    }
+  }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    setAccessibilityElement(true)
+    setAccessibilityRole(.image)
+  }
+
+  required init?(coder: NSCoder) { fatalError("FileIcon is created programmatically") }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard let image, image.size.width > 0, image.size.height > 0 else { return }
+    let factor = min(bounds.width / image.size.width, bounds.height / image.size.height)
+    let w = image.size.width * factor, h = image.size.height * factor
+    let rect = NSRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
+    image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+               respectFlipped: true, hints: nil)
+  }
+}
+
 private final class FileCell: NSTableCellView {
   static let reuseID = NSUserInterfaceItemIdentifier("file")
   private static let folderImage = NSImage(
-    systemSymbolName: "folder", accessibilityDescription: tr("Folder", "文件夹"))
+    systemSymbolName: "folder", accessibilityDescription: tr("Folder", "文件夹"))?
+    .withSymbolConfiguration(.init(paletteColors: [.controlAccentColor]))
   private static let fileImage = NSImage(
-    systemSymbolName: "doc", accessibilityDescription: tr("File", "文件"))
+    systemSymbolName: "doc", accessibilityDescription: tr("File", "文件"))?
+    .withSymbolConfiguration(.init(paletteColors: [.secondaryLabelColor]))
   private static let formatter = ByteCountFormatter()
-  private let icon = NSImageView()
+  private let icon = FileIcon(frame: .zero)
   private let name = NSTextField(labelWithString: "")
   private let size = NSTextField(labelWithString: "")
 
   init() {
     super.init(frame: .zero)
     identifier = Self.reuseID
-    imageView = icon
     textField = name
     name.lineBreakMode = .byTruncatingTail
     size.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
@@ -191,7 +220,6 @@ private final class FileCell: NSTableCellView {
 
   func configure(_ entry: ListEntry, logical: Bool) {
     icon.image = entry.dir ? Self.folderImage : Self.fileImage
-    icon.contentTintColor = entry.dir ? .controlAccentColor : .secondaryLabelColor
     name.stringValue = entry.name
     size.stringValue = Self.formatter.string(
       fromByteCount: Int64(clamping: logical ? entry.logical : entry.disk))
