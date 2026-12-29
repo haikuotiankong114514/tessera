@@ -23,6 +23,7 @@ import Foundation
     try testSlowVolumeRefresh()
     try testListPaging(in: root)
     try testLiveList(in: root)
+    try testQueuedNavigation(in: root)
     try testFileList(in: root)
     if CommandLine.arguments.contains("--list-only") {
       print(
@@ -169,6 +170,70 @@ import Foundation
     assert(store.entries.count == 215 && Set(store.entries.map(\.id)).count == 215)
     assert(!store.listHasMore)
     assert(store.entries.map(\.logical) == store.entries.map(\.logical).sorted(by: >))
+  }
+
+  @MainActor static func testQueuedNavigation(in root: URL) throws {
+    let fm = FileManager.default
+    let base = root.appendingPathComponent("navigation", isDirectory: true)
+    let first = base.appendingPathComponent("first", isDirectory: true)
+    let second = base.appendingPathComponent("second", isDirectory: true)
+    try fm.createDirectory(at: first, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: base) }
+    try fm.createDirectory(at: second, withIntermediateDirectories: false)
+    try Data([1]).write(to: base.appendingPathComponent("file"))
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.listVisible = true
+    store.start(base)
+    try wait { store.status.done && store.entries.count == 3 }
+    store.monitor?.stop()
+    let a = store.entries.first { $0.name == "first" }!.id
+    let b = store.entries.first { $0.name == "second" }!.id
+    let file = store.entries.first { $0.name == "file" }!.id
+    func drain() throws {
+      let barrier = DispatchSemaphore(value: 0)
+      store.worker.async { DispatchQueue.main.async { barrier.signal() } }
+      try wait { barrier.wait(timeout: .now()) == .success }
+    }
+
+    // No main-queue callback can run between commands in each pair.
+    store.navigate(a)
+    store.navigate(b)
+    try drain()
+    assert(store.view == b && store.history == [0] && store.forward.isEmpty)
+    store.navigate(a)
+    store.navigate(a)
+    try drain()
+    assert(store.view == a && store.history == [0, b])
+    store.goBack()
+    store.goBack()
+    try drain()
+    assert(store.view == 0 && store.history.isEmpty && store.forward == [a, b])
+    store.goForward()
+    store.goForward()
+    try drain()
+    assert(store.view == a && store.history == [0, b] && store.forward.isEmpty)
+    store.goBack()
+    try drain()
+    assert(store.view == b && store.history == [0] && store.forward == [a])
+    store.goBack()
+    store.goForward()
+    try drain()
+    assert(store.view == b && store.history == [0] && store.forward == [a])
+
+    try fm.removeItem(at: first)
+    let revision = store.status.rev
+    store.dirty.insert(store.root!)
+    store.flushDirty()
+    try wait { store.status.rev != revision && !store.listLoading }
+    store.goForward()
+    try drain()
+    assert(store.view == b && store.history == [0] && store.forward.isEmpty)
+    store.navigate(a)
+    try drain()
+    store.navigate(file)
+    try drain()
+    assert(store.view == b && store.history == [0] && store.forward.isEmpty)
   }
 
   @MainActor static func testLiveList(in root: URL) throws {

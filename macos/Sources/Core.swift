@@ -717,23 +717,70 @@ enum FinderAccess {
     loadList(reset: true)
     refreshNav()
   }
-  func navigate(_ id: UInt32, record: Bool = true) {
-    guard let core = handle, id != view else { return }
-    let gen = generation
+  // Commit history only after the destination is known to be a live folder.
+  // Repeated Back/Forward commands count from the last committed view.
+  private var navigationRequest: UInt64 = 0
+  private var pendingSteps = 0
+
+  func navigate(_ id: UInt32) { resolveNavigation([id], steps: 0) }
+  func goBack() { travel(-1) }
+  func goForward() { travel(1) }
+
+  private func travel(_ delta: Int) {
+    let steps = pendingSteps + delta
+    if steps == 0 {
+      navigationRequest &+= 1
+      pendingSteps = 0
+      return
+    }
+    resolveNavigation(steps < 0 ? history : forward, steps: steps)
+  }
+
+  private func resolveNavigation(_ route: [UInt32], steps: Int) {
+    let count = max(1, abs(steps))
+    guard let core = handle, count <= route.count else { return }
+    navigationRequest &+= 1
+    pendingSteps = steps
+    let request = navigationRequest, gen = generation, origin = view
     worker.async { [weak self] in
-      let target = try? decode(Entry.self, ts_details(core.pointer, id))
-      DispatchQueue.main.async {
-        guard let self, self.generation == gen, target?.dir == true else { return }
-        if record {
-          self.history.append(self.view)
+      var target = origin
+      var visited = [UInt32]()
+      var consumed = 0
+      for id in route.reversed() {
+        consumed += 1
+        guard id != target,
+          (try? decode(Entry.self, ts_details(core.pointer, id)))?.dir == true else { continue }
+        visited.append(target)
+        target = id
+        if visited.count == count { break }
+      }
+      DispatchQueue.main.async { [target, visited, consumed] in
+        guard let self, self.generation == gen, self.navigationRequest == request,
+          self.view == origin else { return }
+        self.pendingSteps = 0
+        if steps < 0 {
+          self.history.removeLast(consumed)
+          self.forward.append(contentsOf: visited)
+        } else if steps > 0 {
+          self.forward.removeLast(consumed)
+          self.history.append(contentsOf: visited)
+        } else if target != origin {
+          self.history.append(origin)
           self.forward = []
         }
-        self.switchView(to: id)
+        guard target != origin else {
+          if steps != 0 { self.objectWillChange.send(); self.changed() }
+          return
+        }
+        self.switchView(to: target)
         self.refreshNav()
       }
     }
   }
+
   private func clearListContext() {
+    navigationRequest &+= 1
+    pendingSteps = 0
     listRequest &+= 1
     listWindow = 100
     requestedRows = 0
@@ -755,16 +802,6 @@ enum FinderAccess {
     loadList(reset: true)
   }
 
-  func goBack() {
-    guard let id = history.popLast() else { return }
-    forward.append(view)
-    navigate(id, record: false)
-  }
-  func goForward() {
-    guard let id = forward.popLast() else { return }
-    history.append(view)
-    navigate(id, record: false)
-  }
   func select(_ ids: [UInt32]) {
     let next = Set(ids.filter { $0 < 0x8000_0000 })
     guard next != selection else { return }
