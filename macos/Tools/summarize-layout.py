@@ -144,9 +144,16 @@ def motion_run(data, pacing):
         return None
     sample = {k: data[k] for k in ("changes", "manualRefreshes", "revisions", "rendererErrors",
                                    "elapsed", "displayMaxHz", "scanMs") if integer(data.get(k))}
-    for k in ("liveUpdates", "reducedMotion"):
+    for k in ("liveUpdates", "reducedMotion", "lowPowerModeSeen"):
         if isinstance(data.get(k), bool):
             sample[k] = data[k]
+    if integer(data.get("logicalCPUs")) and data["logicalCPUs"] > 0:
+        sample["logicalCPUs"] = data["logicalCPUs"]
+    for k in ("firstLoad1m", "lastLoad1m", "peakLoad1m"):
+        if number(data.get(k)):
+            sample[k] = round(data[k], 2)
+    if data.get("peakThermalState") in ("nominal", "fair", "serious", "critical", "unknown"):
+        sample["peakThermalState"] = data["peakThermalState"]
     sample.update(stage=stage, seconds=target, foregroundSeconds=round(visible, 3),
                   coveragePercent=round(pacing["activeMs"] / (target * 10), 2),
                   fullRun=(stage == "complete" and visible >= target and

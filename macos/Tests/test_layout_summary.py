@@ -80,8 +80,16 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(summarize(r)["motion"]["coveragePercent"], 6.67)
         r["motion"].update(stage="complete")
         self.assertFalse(summarize(r)["motion"]["fullRun"])
-        r["motion"].update(seconds=120)
-        self.assertTrue(summarize(r)["motion"]["fullRun"])
+        r["motion"].update(seconds=120, firstLoad1m=3.125, peakLoad1m=8.5, lastLoad1m=4,
+                           logicalCPUs=8, peakThermalState="fair", lowPowerModeSeen=False)
+        summary = summarize(r)["motion"]
+        self.assertTrue(summary["fullRun"])
+        self.assertEqual(summary["peakLoad1m"], 8.5)
+        self.assertEqual(summary["peakThermalState"], "fair")
+        self.assertFalse(summary["lowPowerModeSeen"])
+        r["motion"].update(peakThermalState="private", peakLoad1m=float("nan"), logicalCPUs=True)
+        for k in ("peakThermalState", "peakLoad1m", "logicalCPUs"):
+            self.assertNotIn(k, summarize(r)["motion"])
         self.assertNotIn("private", json.dumps(summarize(r)))
         r["motion"].update(stage="private")
         self.assertNotIn("motion", summarize(r))

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 import WebKit
 
@@ -28,6 +29,7 @@ private struct ForegroundClock {
   private var window: NSWindow?
   private weak var motionWeb: WKWebView?
   private var foregroundClock = ForegroundClock()
+  private var peakThermalState = ProcessInfo.ThermalState.nominal
   private var stopping = false
   private let output: URL
   private let seconds: Int
@@ -123,6 +125,29 @@ private struct ForegroundClock {
       try await Task.sleep(for: .milliseconds(50))
     }
     throw failure("WebKit timed out.")
+  }
+
+  // Sample alongside foreground snapshots only. System load is a shared
+  // one-minute average and does not attribute work to Tessera.
+  private func recordConditions() {
+    let system = ProcessInfo.processInfo
+    progress["logicalCPUs"] = system.processorCount
+    progress["lowPowerModeSeen"] = system.isLowPowerModeEnabled || progress["lowPowerModeSeen"] as? Bool == true
+    let state = system.thermalState
+    if state.rawValue > peakThermalState.rawValue { peakThermalState = state }
+    switch peakThermalState {
+    case .nominal: progress["peakThermalState"] = "nominal"
+    case .fair: progress["peakThermalState"] = "fair"
+    case .serious: progress["peakThermalState"] = "serious"
+    case .critical: progress["peakThermalState"] = "critical"
+    @unknown default: progress["peakThermalState"] = "unknown"
+    }
+    var load = 0.0
+    if getloadavg(&load, 1) == 1, load.isFinite, load >= 0 {
+      if progress["firstLoad1m"] == nil { progress["firstLoad1m"] = load }
+      progress["lastLoad1m"] = load
+      progress["peakLoad1m"] = max(load, progress["peakLoad1m"] as? Double ?? 0)
+    }
   }
 
   private func record(_ pacing: [String: Any]) {
@@ -228,6 +253,7 @@ private struct ForegroundClock {
         // Do not wake a suspended WebContent process. Keep the last snapshot
         // and its timestamp visible until the window returns to the foreground.
         if foreground {
+          recordConditions()
           let snapshot = try await evaluate(web, "return window.tessera.measurePacing();")
           if let pacing = snapshot as? [String: Any] {
             record(pacing)
@@ -270,6 +296,7 @@ private struct ForegroundClock {
     // partial interval, then stop sending timer changes during export.
     motionWeb = nil
     visible = foregroundClock.elapsed(at: ProcessInfo.processInfo.systemUptime)
+    if foregroundClock.running { recordConditions() }
     progress["elapsed"] = Int(start.duration(to: clock.now).components.seconds)
     progress["foregroundSeconds"] = visible
     progress["paused"] = !foregroundClock.running

@@ -144,6 +144,12 @@ Close the window to export an interrupted run. Check for Reduce Motion
 and keep window dimensions, display refresh, power and background load
 consistent for comparisons.
 
+Foreground snapshots record logical CPU count, Low Power Mode and the
+highest sampled thermal state. Where available, `firstLoad1m`, `lastLoad1m`
+and `peakLoad1m` describe the system-wide one-minute load average at those
+samples. These readings can flag runs taken under different conditions.
+They cannot identify which process caused a delay.
+
 A new `Motion-<UUID>` directory beside the test app receives `progress.json`
 every ten seconds and `report.json` on exit. An optional second argument
 specifies a new output directory. To summarize a report, run
