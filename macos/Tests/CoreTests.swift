@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 
 @main struct NativeTests {
@@ -24,6 +25,7 @@ import Foundation
     try testListPaging(in: root)
     try testLiveList(in: root)
     try testQueuedNavigation(in: root)
+    try testQueuedSelection(in: root)
     try testFileList(in: root)
     if CommandLine.arguments.contains("--list-only") {
       print(
@@ -170,6 +172,82 @@ import Foundation
     assert(store.entries.count == 215 && Set(store.entries.map(\.id)).count == 215)
     assert(!store.listHasMore)
     assert(store.entries.map(\.logical) == store.entries.map(\.logical).sorted(by: >))
+  }
+
+  @MainActor static func testQueuedSelection(in root: URL) throws {
+    let fm = FileManager.default
+    let base = root.appendingPathComponent("selections", isDirectory: true)
+    try fm.createDirectory(at: base, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: base) }
+    for name in ["first", "second"] {
+      try Data([1]).write(to: base.appendingPathComponent(name))
+    }
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.start(base)
+    try wait { store.status.done && !store.pollBusy }
+    store.monitor?.stop()
+    let core = store.handle!
+    let rows = try decode(ListPage.self, ts_list_page(core.pointer, 0, 0, 100, false))
+      .entries.sorted { $0.id < $1.id }
+    let low = rows[0].id, high = rows[1].id
+    var published = [UInt32]()
+    let observer = store.$selected.compactMap { $0?.id }.sink { published.append($0) }
+    defer { observer.cancel() }
+
+    func blocked(_ body: () throws -> Void) rethrows {
+      let gate = DispatchSemaphore(value: 0)
+      store.worker.async { _ = gate.wait(timeout: .now() + 20) }
+      defer { gate.signal() }
+      try body()
+    }
+
+    // One live ID plus 9,999 obsolete IDs. Only the first and final snapshots
+    // should reach the serial worker, and only the final result may publish.
+    let before = store.selectionRequest
+    blocked {
+      var ids = Array(UInt32(100_000)..<UInt32(110_000))
+      for i in 0..<100 {
+        ids[0] = i.isMultiple(of: 2) ? low : high
+        ids[1] = UInt32(200_000 + i)
+        store.select(ids)
+      }
+      assert(store.selection.count == 10_000 && store.selectionRequest == before + 1)
+    }
+    try wait { store.selection == [high] && store.selected?.id == high }
+    assert(store.selectionRequest == before + 2 && published == [high])
+
+    // Poll's callback asks to validate the same IDs again. The first read
+    // sees the old tree, then the queued refresh removes the lower ID.
+    published.removeAll()
+    let path = Array(store.root!.path.utf8)
+    try blocked {
+      store.poll(core, generation: store.generation)
+      store.select([low, high])
+      try fm.removeItem(at: base.appendingPathComponent(rows[0].name))
+      store.worker.async {
+        _ = path.withUnsafeBufferPointer { unpack(ts_refresh(core.pointer, $0.baseAddress, $0.count)) }
+      }
+    }
+    try wait { store.selection == [high] && store.selected?.id == high }
+    assert(store.selectionRequest == before + 4 && published == [high])
+
+    // An obsolete callback must not launch another read or leave the new
+    // generation busy. The new scan can reuse an ID for a different file.
+    published.removeAll()
+    blocked {
+      store.select([low])
+      store.select([high])
+      store.rescan()
+    }
+    try wait { store.status.done && !store.pollBusy }
+    assert(store.selection.isEmpty && store.selected == nil && published.isEmpty)
+    assert(store.selectionRequest == before + 5)
+    let page = try decode(ListPage.self, ts_list_page(store.handle!.pointer, 0, 0, 100, false))
+    let survivor = page.entries[0]
+    store.select([survivor.id])
+    try wait { store.selected?.name == survivor.name }
+    assert(store.selectionRequest == before + 6 && published == [survivor.id])
   }
 
   @MainActor static func testQueuedNavigation(in root: URL) throws {

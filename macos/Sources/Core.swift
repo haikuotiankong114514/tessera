@@ -211,6 +211,9 @@ enum FinderAccess {
     didSet { updateLoadedSelectionCount() }
   }
   private var loadedSelectionCount = 0
+  private enum SelectionRefresh { case idle, reading, pending }
+  private var selectionRefresh = SelectionRefresh.idle
+  private(set) var selectionRequest: UInt64 = 0
   private var listRevision: UInt32?
   // A live refresh keeps a pending append. Hiding or changing size mode
   // cancels it and restores only the rows that were actually published.
@@ -779,6 +782,7 @@ enum FinderAccess {
   }
 
   private func clearListContext() {
+    selectionRefresh = .idle
     navigationRequest &+= 1
     pendingSteps = 0
     listRequest &+= 1
@@ -812,8 +816,16 @@ enum FinderAccess {
   }
 
   private func refreshSelection() {
+    // The published selection is the latest pending snapshot. A tree refresh
+    // must repeat validation even if the set of IDs has not changed.
+    if selectionRefresh != .idle {
+      selectionRefresh = .pending
+      return
+    }
     guard !selection.isEmpty, let core = handle else { return }
-    let gen = generation
+    selectionRefresh = .reading
+    selectionRequest &+= 1
+    let request = selectionRequest, gen = generation
     let snapshot = selection
     worker.async { [weak self] in
       // A re-sort can move a selected file beyond the loaded prefix. Only
@@ -825,7 +837,15 @@ enum FinderAccess {
       let live = count == ids.count ? snapshot : Set(ids.prefix(count))
       let result = live.min().flatMap { try? decode(Entry.self, ts_details(core.pointer, $0)) }
       DispatchQueue.main.async {
-        guard let self, self.generation == gen, self.selection == snapshot else { return }
+        guard let self, self.generation == gen, self.selectionRequest == request,
+          self.selectionRefresh != .idle else { return }
+        let pending = self.selectionRefresh == .pending
+        self.selectionRefresh = .idle
+        if pending {
+          self.refreshSelection()
+          return
+        }
+        guard self.selection == snapshot else { return }
         if live != snapshot {
           self.selection = live
           self.changed()
@@ -1188,12 +1208,15 @@ enum FinderAccess {
   // Count loaded rows, including those scrolled out of view. Recompute only
   // when one of the two published inputs changes, never on a render tick.
   private func updateLoadedSelectionCount() {
-    loadedSelectionCount = 0
-    guard !selection.isEmpty else { return }
-    for entry in entries where selection.contains(entry.id) {
-      loadedSelectionCount += 1
-      if loadedSelectionCount == selection.count { break }
+    let ids = selection
+    var loaded = 0
+    if !ids.isEmpty {
+      for entry in entries where ids.contains(entry.id) {
+        loaded += 1
+        if loaded == ids.count { break }
+      }
     }
+    loadedSelectionCount = loaded
   }
 
   struct SelectionSnapshot: Equatable {

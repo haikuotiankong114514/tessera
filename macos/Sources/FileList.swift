@@ -131,9 +131,9 @@ struct FileList: NSViewRepresentable {
         updating = false
         return
       }
-      let ids = indices.map { rows[$0].id }
-      selection = Set(ids)
-      store.select(ids)
+      store.select(indices.map { rows[$0].id })
+      // Share storage so an unrelated update need not compare every ID.
+      selection = store.selection
     }
 
     @objc func openFolder(_ table: NSTableView) {
