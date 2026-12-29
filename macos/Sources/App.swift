@@ -202,18 +202,13 @@ struct Content: View {
             }
           }.font(.callout).padding(.horizontal, 14).padding(.vertical, 9)
           Divider()
-          HSplitView {
-            if store.listVisible {
-              FileList(store: store).frame(minWidth: 210, idealWidth: 260, maxWidth: 380)
-            }
-            Treemap(store: store).frame(minWidth: 280).accessibilityLabel(
+          NativePanels(
+            store: store, listVisible: store.listVisible, inspectorVisible: store.inspectorVisible,
+            map: Treemap(store: store).accessibilityLabel(
               tr(
                 "Disk usage treemap. Use Show File List for accessible navigation.",
                 "磁盘占用树图，可打开文件列表进行辅助功能导航。"))
-            if store.inspectorVisible {
-              Inspector(store: store).frame(minWidth: 210, idealWidth: 240, maxWidth: 300)
-            }
-          }
+          ).frame(maxWidth: .infinity, maxHeight: .infinity)
           Divider()
           HStack(spacing: 12) {
             if store.isScanning {
