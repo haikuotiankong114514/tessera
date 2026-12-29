@@ -28,7 +28,7 @@ final class CoreHandle: @unchecked Sendable {
     ts_release(pointer)
   }
 }
-struct ScanStatus: Codable {
+struct ScanStatus: Codable, Equatable {
   var files: UInt64 = 0, dirs: UInt64 = 0, scanned: UInt64 = 0, logical: UInt64 = 0
   var errors: UInt64 = 0, nodes: UInt64 = 0, treeBytes: UInt64 = 0, elapsedMs: UInt64 = 0
   var done = false
@@ -36,6 +36,12 @@ struct ScanStatus: Codable {
   var error: String?
   var capacity: UInt64 = 0, free: UInt64 = 0
 }
+// A scan can publish counters ten times per second. Keep those ticks
+// local to the progress views while the rest of the window stays usable.
+@MainActor final class ScanProgress: ObservableObject {
+  @Published fileprivate(set) var status = ScanStatus()
+}
+
 struct FileIdentity: Codable, Hashable {
   let device: Int32
   let inode: UInt64
@@ -72,6 +78,16 @@ struct ListEntry: Decodable, Identifiable, Equatable {
   var path: String?
   var parent: UInt32?
   var modified: Int64?
+}
+
+// The AppKit table and its progress label share a stable subscription
+// across navigation, paging and changes to the visible sort order.
+@MainActor final class ListPresentation: ObservableObject {
+  @Published fileprivate(set) var entries = [ListEntry]()
+  @Published fileprivate(set) var loading = false
+  @Published fileprivate(set) var hasMore = false
+  @Published fileprivate(set) var total: Int?
+  @Published fileprivate(set) var failed = false
 }
 
 struct ListPage: Decodable {
@@ -275,7 +291,18 @@ enum FinderAccess {
   @Published private var requestingFolder: URL?
   @Published private var mountedPermissionLocations: [ScanPermissionLocation] = []
   @Published var root: URL?
-  @Published var status = ScanStatus()
+  let scanProgress = ScanProgress()
+  var status: ScanStatus {
+    get { scanProgress.status }
+    set {
+      let old = scanProgress.status
+      guard old != newValue else { return }
+      // Controls throughout the window depend on isScanning. Ordinary
+      // counter changes and live revisions need only the local observers.
+      if old.done != newValue.done { objectWillChange.send() }
+      scanProgress.status = newValue
+    }
+  }
   @Published var generation: UInt32 = 0 {
     didSet { if oldValue != generation { renderMetrics.update(nil) } }
   }
@@ -307,8 +334,13 @@ enum FinderAccess {
     }
   }
   @Published var selected: Entry?
-  @Published var entries = [ListEntry]() {
-    didSet { updateLoadedSelectionCount() }
+  let list = ListPresentation()
+  var entries: [ListEntry] {
+    get { list.entries }
+    set {
+      list.entries = newValue
+      updateLoadedSelectionCount()
+    }
   }
   private var loadedSelectionCount = 0
   private var mapSelectionHiddenCount = 0
@@ -320,10 +352,13 @@ enum FinderAccess {
   // cancels it and restores only the rows that were actually published.
   private var listWindow = 100
   private var requestedRows = 0
-  @Published private(set) var listLoading = false
-  @Published private(set) var listHasMore = false
-  @Published private(set) var listTotal: Int?
-  @Published private(set) var listLoadFailed = false
+  private(set) var listLoading: Bool {
+    get { list.loading }
+    set { if list.loading != newValue { list.loading = newValue } }
+  }
+  var listHasMore: Bool { list.hasMore }
+  var listTotal: Int? { list.total }
+  var listLoadFailed: Bool { list.failed }
   private let listRead = LatestRead()
   var readListPage: @Sendable (CoreHandle, UInt32, UInt32, UInt32, Bool) -> ListPage? = {
     core, id, offset, limit, logical in
@@ -348,7 +383,7 @@ enum FinderAccess {
   @Published var notice: String?
   @Published var operation = false
   @Published var active = true
-  var handle: CoreHandle?
+  @Published var handle: CoreHandle?
   let worker = DispatchQueue(
     label: "io.github.haikuotiankong114514.tessera.core", qos: .userInitiated)
   var render: (() -> Void)?
@@ -1302,10 +1337,10 @@ enum FinderAccess {
   }
 
   private func clearListRows() {
-    if listLoadFailed { listLoadFailed = false }
+    if listLoadFailed { list.failed = false }
     if !entries.isEmpty { entries = [] }
-    if listHasMore { listHasMore = false }
-    if listTotal != nil { listTotal = nil }
+    if listHasMore { list.hasMore = false }
+    if listTotal != nil { list.total = nil }
   }
 
   func loadList(reset: Bool, minimumRows: Int = 100) {
@@ -1322,7 +1357,7 @@ enum FinderAccess {
       return
     }
     guard showFileList, let core = handle else { return }
-    if listLoadFailed { listLoadFailed = false }
+    if listLoadFailed { list.failed = false }
     listLoading = true
     let gen = generation
     let id = view
@@ -1351,7 +1386,7 @@ enum FinderAccess {
       }
       guard let page, page.error == nil, (page.search ?? 0) == search else {
         if reset { self.clearListRows() }
-        self.listLoadFailed = true
+        self.list.failed = true
         return
       }
       if reset {
@@ -1365,8 +1400,8 @@ enum FinderAccess {
       }
       self.listWindow = max(100, self.entries.count)
       self.listRevision = page.rev
-      if self.listTotal != page.total { self.listTotal = page.total }
-      if self.listHasMore != page.hasMore { self.listHasMore = page.hasMore }
+      if self.listTotal != page.total { self.list.total = page.total }
+      if self.listHasMore != page.hasMore { self.list.hasMore = page.hasMore }
     }
   }
   func scheduleDirty() {

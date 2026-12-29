@@ -295,7 +295,7 @@ extension NativeTests {
     // The old append is ahead of the reopen on the serial queue. It may
     // finish, but must never publish its rows, even for a single update.
     var published = [Int]()
-    let observation = store.$entries.dropFirst().sink { published.append($0.count) }
+    let observation = store.list.$entries.dropFirst().sink { published.append($0.count) }
     let oldButton = footer()
     assert(oldButton.sendAction(oldButton.action, to: oldButton.target))
     store.listVisible = false
@@ -404,7 +404,7 @@ extension NativeTests {
     let scrollEvent = NSEvent(cgEvent: event)!
     assert(scrollEvent.scrollingDeltaY < 0 && scrollEvent.phase.isEmpty)
     var counts = [Int]()
-    let changes = store.$entries.dropFirst().sink { counts.append($0.count) }
+    let changes = store.list.$entries.dropFirst().sink { counts.append($0.count) }
     table.enclosingScrollView!.scrollWheel(with: scrollEvent)
     assert(store.listLoading)
     store.listVisible = false

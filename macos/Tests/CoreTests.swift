@@ -3,6 +3,34 @@ import Combine
 import Foundation
 
 @main struct NativeTests {
+  @MainActor private static func testProgressObservers() {
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.listVisible = true
+    store.select([1])
+    var global = 0, scans = 0, lists = 0
+    let browser = store.objectWillChange.sink { global += 1 }
+    let scan = store.scanProgress.objectWillChange.sink { scans += 1 }
+    let list = store.list.objectWillChange.sink { lists += 1 }
+    withExtendedLifetime((browser, scan, list)) {
+      for n in 1...100 {
+        // Empty files advance the file count without changing bytes.
+        let tick = ScanStatus(files: UInt64(n))
+        store.status = tick
+        store.status = tick
+        let id: UInt32 = n.isMultiple(of: 2) ? 1 : 2
+        store.entries = [ListEntry(id: id, name: "item", disk: 0, logical: 0, dir: false)]
+        assert(store.selectionSnapshot.outsideList == (id == 1 ? 0 : 1))
+      }
+      assert(scans == 100 && lists == 100 && global == 0)
+      store.status.done = true
+      store.status.rev &+= 1
+      assert(scans == 102 && global == 1)
+      store.status = ScanStatus()
+      assert(scans == 103 && global == 2)
+    }
+  }
+
   @MainActor static func wait(_ condition: () -> Bool, seconds: Double = 10, line: UInt = #line)
     throws
   {
@@ -19,6 +47,7 @@ import Foundation
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
     NSApplication.shared.setActivationPolicy(.prohibited)
+    testProgressObservers()
     try testMapState()
     try testSearchAndAge(in: root)
     try testMapBridge(in: root)
@@ -192,7 +221,7 @@ import Foundation
     try wait { store.status.done && store.entries.count == 100 && !store.listLoading }
     assert(store.listTotal == 215 && store.listHasMore)
     var totals = [Int?]()
-    let observer = store.$listTotal.sink { totals.append($0) }
+    let observer = store.list.$total.sink { totals.append($0) }
     defer { observer.cancel() }
     store.loadList(reset: false)
     store.setLogical(true) // supersede the pending append with a new first page
@@ -278,9 +307,9 @@ import Foundation
       }
     }
     var counts = [Int]()
-    let observer = store.$entries.sink { counts.append($0.count) }
+    let observer = store.list.$entries.sink { counts.append($0.count) }
     var totals = [Int?]()
-    let totalObserver = store.$listTotal.sink { totals.append($0) }
+    let totalObserver = store.list.$total.sink { totals.append($0) }
     defer { observer.cancel(); totalObserver.cancel() }
     store.loadList(reset: false)
     try wait { entered.wait(timeout: .now()) == .success }

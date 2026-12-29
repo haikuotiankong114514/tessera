@@ -12,7 +12,7 @@ struct TesseraApp: App {
     Window("Tessera for Mac", id: "main") {
       Content(store: store)
         .frame(minWidth: 900, minHeight: 560)
-        .background(TouchBarAnchor(store: store).frame(width: 0, height: 0))
+        .background(TouchBarAnchor(store: store, progress: store.scanProgress).frame(width: 0, height: 0))
         .background(QuickLookAnchor(store: store).frame(width: 0, height: 0))
         .onAppear {
           delegate.store = store
@@ -265,6 +265,72 @@ private struct RenderReadout: View {
   }
 }
 
+private struct ListReadout: View {
+  @ObservedObject var store: Store
+  @ObservedObject var list: ListPresentation
+
+  var body: some View {
+    HStack(spacing: 8) {
+      if list.failed {
+        Button(tr("Retry", "重试")) { store.retryList() }
+          .help(store.listProgress)
+          .accessibilityLabel(tr("Retry loading files", "重新加载文件列表"))
+      }
+      if store.selection.isEmpty {
+        Text(store.listProgress).foregroundStyle(store.searchError == nil ? Color.secondary : Color.orange)
+          .help(store.listProgress)
+      } else {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 8) {
+            Text(store.listProgress).foregroundStyle(.secondary)
+            Text(store.selectionSnapshot.summary)
+          }.fixedSize()
+          Text(store.selectionSnapshot.summary)
+        }
+      }
+    }.font(.caption).monospacedDigit().lineLimit(1).layoutPriority(1)
+  }
+}
+
+private struct ScanReadout: View {
+  @ObservedObject var store: Store
+  @ObservedObject var progress: ScanProgress
+
+  var body: some View {
+    let status = progress.status
+    HStack(spacing: 12) {
+      if store.isScanning {
+        ProgressView().controlSize(.small)
+        Text(tr("Scanning", "正在扫描"))
+      } else {
+        let live = status.error == nil && store.liveUpdatesAvailable
+        Image(systemName: live ? "checkmark.circle" : "exclamationmark.circle")
+          .foregroundStyle(.secondary)
+        if status.error != nil {
+          Text(tr("Partial results", "部分结果"))
+        } else if live {
+          Text(tr("Live", "实时更新"))
+        } else {
+          Text(tr("Manual refresh", "需手动刷新"))
+            .help(tr("Rescan to see file changes.", "请重新扫描以查看文件变更。"))
+        }
+      }
+      if store.showRenderStatus { RenderReadout(metrics: store.renderMetrics) }
+      Text(
+        "\(status.files.formatted()) \(tr("files","个文件")) · \(status.dirs.formatted()) \(tr("folders","个文件夹"))"
+      ).monospacedDigit()
+      Spacer()
+      Text(sizeText(status.scanned)).monospacedDigit()
+      if status.errors > 0 {
+        Button("\(status.errors) \(tr("unreadable","项无法读取"))") {
+          store.showPermissionHelp()
+        }.buttonStyle(.borderless)
+      }
+    }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8).foregroundStyle(
+      .secondary)
+  }
+}
+
 struct Content: View {
   @ObservedObject var store: Store
   var body: some View {
@@ -346,25 +412,7 @@ struct Content: View {
             MapBreadcrumbs(store)
             Spacer()
             if store.showFileList {
-              HStack(spacing: 8) {
-                if store.listLoadFailed {
-                  Button(tr("Retry", "重试")) { store.retryList() }
-                    .help(store.listProgress)
-                    .accessibilityLabel(tr("Retry loading files", "重新加载文件列表"))
-                }
-                if store.selection.isEmpty {
-                  Text(store.listProgress).foregroundStyle(store.searchError == nil ? Color.secondary : Color.orange)
-                    .help(store.listProgress)
-                } else {
-                  ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                      Text(store.listProgress).foregroundStyle(.secondary)
-                      Text(store.selectionSnapshot.summary)
-                    }.fixedSize()
-                    Text(store.selectionSnapshot.summary)
-                  }
-                }
-              }.font(.caption).monospacedDigit().lineLimit(1).layoutPriority(1)
+              ListReadout(store: store, list: store.list)
             } else if store.selectionSnapshot.hiddenOnMap > 0 {
               Text(store.selectionSnapshot.summary)
                 .font(.caption).monospacedDigit().lineLimit(1).layoutPriority(1)
@@ -379,36 +427,7 @@ struct Content: View {
                 "磁盘占用树图，可打开文件列表进行辅助功能导航。"))
           ).frame(maxWidth: .infinity, maxHeight: .infinity)
           Divider()
-          HStack(spacing: 12) {
-            if store.isScanning {
-              ProgressView().controlSize(.small)
-              Text(tr("Scanning", "正在扫描"))
-            } else {
-              let live = store.status.error == nil && store.liveUpdatesAvailable
-              Image(systemName: live ? "checkmark.circle" : "exclamationmark.circle")
-                .foregroundStyle(.secondary)
-              if store.status.error != nil {
-                Text(tr("Partial results", "部分结果"))
-              } else if live {
-                Text(tr("Live", "实时更新"))
-              } else {
-                Text(tr("Manual refresh", "需手动刷新"))
-                  .help(tr("Rescan to see file changes.", "请重新扫描以查看文件变更。"))
-              }
-            }
-            if store.showRenderStatus { RenderReadout(metrics: store.renderMetrics) }
-            Text(
-              "\(store.status.files.formatted()) \(tr("files","个文件")) · \(store.status.dirs.formatted()) \(tr("folders","个文件夹"))"
-            ).monospacedDigit()
-            Spacer()
-            Text(sizeText(store.status.scanned)).monospacedDigit()
-            if store.status.errors > 0 {
-              Button("\(store.status.errors) \(tr("unreadable","项无法读取"))") {
-                store.showPermissionHelp()
-              }.buttonStyle(.borderless)
-            }
-          }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8).foregroundStyle(
-            .secondary)
+          ScanReadout(store: store, progress: store.scanProgress)
         }
         if let notice = store.notice {
           Divider()
@@ -549,6 +568,7 @@ private struct InspectorLegend: View {
 
 struct Inspector: View {
   @ObservedObject var store: Store
+  @ObservedObject var progress: ScanProgress
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
@@ -591,9 +611,9 @@ struct Inspector: View {
         } else {
           Text(tr("Disk Overview", "磁盘概览")).font(.headline)
           if store.root != nil {
-            row(tr("Scanned files", "已统计文件"), sizeText(store.status.scanned))
-            row(tr("Volume capacity", "卷容量"), sizeText(store.status.capacity))
-            row(tr("Volume available", "卷可用空间"), sizeText(store.status.free))
+            row(tr("Scanned files", "已统计文件"), sizeText(progress.status.scanned))
+            row(tr("Volume capacity", "卷容量"), sizeText(progress.status.capacity))
+            row(tr("Volume available", "卷可用空间"), sizeText(progress.status.free))
             Divider()
             Text(
               tr(

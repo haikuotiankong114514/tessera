@@ -73,7 +73,7 @@ struct NativePanels<Map: View>: NSViewControllerRepresentable {
       c.files = item
     }
     if inspectorVisible, c.details == nil {
-      let item = panel(Inspector(store: store), width: c.browser.detailsWidth, maximum: 300)
+      let item = panel(Inspector(store: store, progress: store.scanProgress), width: c.browser.detailsWidth, maximum: 300)
       split.addSplitViewItem(item)
       c.details = item
     }

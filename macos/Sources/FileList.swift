@@ -29,6 +29,12 @@ private final class FileTable: NSTableView {
 /// those rows until the next update, including during a live reorder.
 struct FileList: NSViewRepresentable {
   @ObservedObject var store: Store
+  @ObservedObject private var list: ListPresentation
+
+  init(store: Store) {
+    self.store = store
+    list = store.list
+  }
 
   func makeCoordinator() -> Coordinator { Coordinator(store) }
 

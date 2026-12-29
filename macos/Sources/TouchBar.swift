@@ -3,6 +3,7 @@ import SwiftUI
 
 struct TouchBarAnchor: NSViewRepresentable {
   @ObservedObject var store: Store
+  @ObservedObject var progress: ScanProgress
   func makeCoordinator() -> Controller { Controller(store) }
   func makeNSView(context: Context) -> Anchor {
     let view = Anchor()
