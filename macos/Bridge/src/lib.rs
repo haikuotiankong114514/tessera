@@ -377,28 +377,35 @@ fn ranked_children(
     offset: usize,
     limit: usize,
     mode: SizeMode,
-) -> (Vec<NodeId>, bool) {
+) -> (Vec<NodeId>, usize) {
     if dir.index() >= t.len() || !t.node(dir).is_dir() || t.is_deleted(dir) {
-        return (Vec::new(), false);
+        return (Vec::new(), 0);
     }
     let mut ids = t.children(dir).collect::<Vec<_>>();
-    if offset >= ids.len() {
-        return (Vec::new(), false);
+    let total = ids.len();
+    if offset >= total || limit == 0 {
+        return (Vec::new(), total);
     }
-    // A total order keeps equal-sized entries on consistent pages.
+    let end = offset.saturating_add(limit).min(total);
+    // A total order keeps equal-sized entries on consistent pages. Cut off
+    // the larger unused side first so the second partition stays small.
     let key = |&id: &NodeId| (std::cmp::Reverse(mode.of(&t.node(id))), id);
-    if offset > 0 {
-        ids.select_nth_unstable_by_key(offset, key);
+    if offset < total - end {
+        ids.select_nth_unstable_by_key(end, key);
+        if offset != 0 {
+            ids[..end].select_nth_unstable_by_key(offset, key);
+        }
+    } else {
+        if offset != 0 {
+            ids.select_nth_unstable_by_key(offset, key);
+        }
+        if end < total {
+            ids[offset..].select_nth_unstable_by_key(end - offset, key);
+        }
     }
-    let remaining = &mut ids[offset..];
-    let more = limit < remaining.len();
-    if more {
-        remaining.select_nth_unstable_by_key(limit, key);
-    }
-    let count = remaining.len().min(limit);
-    let page = &mut remaining[..count];
+    let page = &mut ids[offset..end];
     page.sort_unstable_by_key(key);
-    (page.to_vec(), more)
+    (page.to_vec(), total)
 }
 
 #[derive(serde::Serialize)]
@@ -414,6 +421,7 @@ struct ListEntry {
 #[serde(rename_all = "camelCase")]
 struct ListPage {
     entries: Vec<ListEntry>,
+    total: usize,
     has_more: bool,
     rev: u32,
 }
@@ -434,13 +442,14 @@ pub unsafe extern "C" fn ts_list_page(
         return Buffer::json(Value::Null);
     };
     let t = s.tree.read().unwrap_or_else(|e| e.into_inner());
-    let (ids, has_more) = ranked_children(
+    let (ids, total) = ranked_children(
         &t,
         NodeId(id),
         offset as usize,
         limit as usize,
         mode(logical),
     );
+    let has_more = (offset as usize).saturating_add(ids.len()) < total;
     let entries = ids
         .into_iter()
         .map(|id| {
@@ -459,6 +468,7 @@ pub unsafe extern "C" fn ts_list_page(
     Buffer::new(
         serde_json::to_vec(&ListPage {
             entries,
+            total,
             has_more,
             rev,
         })
@@ -615,4 +625,37 @@ pub unsafe extern "C" fn ts_categories(
             .map(|(id, bytes)| json!({"id":id,"bytes":bytes}))
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_match_full_sort_and_report_the_live_total() {
+        let mut tree = Tree::new(b"root");
+        let dir = NodeId::ROOT;
+        let mut children = Vec::new();
+        for i in 0..257 {
+            children.push(tree.add_child(dir, b"item", i % 9, i % 13, NodeFlags(0)));
+        }
+        let deleted = children[42];
+        assert!(tree.mark_deleted(deleted));
+        for mode in [SizeMode::Disk, SizeMode::Logical] {
+            let mut all: Vec<_> = tree.children(dir).collect();
+            assert_eq!(all.len(), 256);
+            all.sort_unstable_by_key(|&id| (std::cmp::Reverse(mode.of(&tree.node(id))), id));
+            for offset in [0, 1, 10, 100, 128, 200, 255, 256, 300] {
+                for limit in [0, 1, 23, 100, 128, 256, usize::MAX] {
+                    let (ids, total) = ranked_children(&tree, dir, offset, limit, mode);
+                    let want: Vec<_> = all.iter().copied().skip(offset).take(limit).collect();
+                    assert_eq!(total, all.len());
+                    assert_eq!(ids, want);
+                }
+            }
+            for invalid in [children[0], deleted, NodeId(u32::MAX)] {
+                assert_eq!(ranked_children(&tree, invalid, 0, 100, mode), (vec![], 0));
+            }
+        }
+    }
 }
