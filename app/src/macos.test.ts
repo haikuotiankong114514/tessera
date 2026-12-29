@@ -97,7 +97,7 @@ async function mount() {
     notifyResize();
   }
   function input(type: string, x: number, extra: Partial<MouseEvent & KeyboardEvent> = {}) {
-    const event = Object.assign(new Event(type, { cancelable: true }), { button: 0, offsetX: x, offsetY: 40 }, extra);
+    const event = Object.assign(new Event(type, { cancelable: true }), { button: 0, clientX: x, clientY: 40 }, extra);
     map.dispatchEvent(event);
     return event;
   }
@@ -126,7 +126,7 @@ describe('macOS layout bridge', () => {
     const read = vi.fn(() => 42);
     Object.defineProperties(tip, { offsetWidth: { get: read }, offsetHeight: { get: read } });
     input('pointermove', 10);
-    input('pointermove', 635, { offsetY: 355 });
+    input('pointermove', 635, { clientY: 355 });
     expect(tip.hidden).toBe(false);
     expect(tip.textContent).toBe(label);
     expect(tip.style).toMatchObject({
@@ -134,6 +134,33 @@ describe('macOS layout bridge', () => {
     });
     expect(read).not.toHaveBeenCalled();
     input('pointerleave', 635);
+    expect(tip.hidden).toBe(true);
+  });
+
+  it('keeps a visible tooltip across labeled tiles and hides it during a deferred lookup', async () => {
+    const { update, reply, input, tip, calls } = web;
+    update();
+    await reply(0, layout([tile(1, 0, 'first'), tile(2, 100, 'second'), tile(3, 200, '')]));
+    const changes: boolean[] = [];
+    let hidden = true;
+    Object.defineProperty(tip, 'hidden', {
+      get: () => hidden,
+      set: (value: boolean) => { changes.push(value); hidden = value; },
+    });
+    input('pointermove', 10);
+    input('pointermove', 110);
+    expect(changes).toEqual([false]);
+    expect(tip.textContent).toBe('second');
+    input('pointermove', 210);
+    expect(tip.hidden).toBe(true);
+    expect(tip.textContent).toBe('');
+    await vi.advanceTimersByTimeAsync(60);
+    expect(calls[1].url.pathname).toBe('/tile-name');
+    input('pointermove', 10);
+    await reply(1, 'stale');
+    expect(tip.textContent).toBe('first');
+    expect(changes).toEqual([false, true, false]);
+    input('pointermove', 410);
     expect(tip.hidden).toBe(true);
   });
 

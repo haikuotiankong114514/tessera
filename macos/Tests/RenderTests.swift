@@ -209,6 +209,11 @@ import WebKit
       };
       const first = await ready(0);
       if (!first.band || !Number.isFinite(first.x)) return false;
+      canvas.dispatchEvent(new PointerEvent('pointermove', {clientX:first.x, clientY:first.y}));
+      const tip = document.getElementById('tip');
+      if (tip.hidden || !tip.textContent) throw Error('Group hover failed');
+      canvas.dispatchEvent(new PointerEvent('pointerleave'));
+      if (!tip.hidden) throw Error('Group tooltip stuck');
       canvas.dispatchEvent(new MouseEvent('dblclick', {clientX:first.x, clientY:first.y}));
       const next = await ready(1);
       if (!next.ids.length || next.ids.some(id => first.ids.includes(id))) return false;

@@ -369,15 +369,20 @@ function positionTip() {
 }
 
 function showTip(name: string) {
-  tip.textContent = name;
-  tip.hidden = !name;
+  if (tip.textContent !== name) tip.textContent = name;
+  if (tip.hidden !== !name) tip.hidden = !name;
   if (name) positionTip();
 }
 
-function clearHover() {
+function cancelHoverLookup() {
+  if (!hoverRequest) return;
   window.clearTimeout(hoverTimer);
-  hoverRequest?.abort();
+  hoverRequest.abort();
   hoverRequest = null;
+}
+
+function clearHover() {
+  cancelHoverLookup();
   hoverRect = undefined;
   host.hoverId = null;
   showTip('');
@@ -392,20 +397,24 @@ function syncHover() {
     positionTip();
     return;
   }
-  clearHover();
+  // Replace a known label in place. Only hide the tooltip when leaving
+  // a tile or when the next tile still needs its name from the bridge.
+  cancelHoverLookup();
   host.hoverId = id;
+  hoverRect = hit?.r;
   markFrame('hover');
   engine.kick();
-  if (!hit || !state) return;
+  if (!hit || !state) return showTip('');
   const rect = hit.r;
-  hoverRect = rect;
   const label = (name: string) => showTip(name && ((rect.note ?? 0) & Note.NotToScale)
     ? `${name} · ${t('kind.notToScale')}` : name);
   if (rect.kind === Kind.Group) label(groupName(rect.count, rect.note));
   else if (rect.kind === Kind.Free) showTip(t('free'));
   else if (rect.kind === Kind.Unscanned) showTip(t('unscanned'));
   else if (rect.name) label(rect.name);
-  else if (isNodeId(rect.id)) {
+  else {
+    showTip('');
+    if (!isNodeId(rect.id)) return;
     const generation = state.generation;
     const request = new AbortController();
     hoverRequest = request;
@@ -425,10 +434,12 @@ function syncHover() {
   }
 }
 
+// macos.html pins the canvas to the viewport origin at 1:1 CSS scale.
+// Client coordinates need no target-relative layout query after tip changes.
 canvas.addEventListener('pointermove', event => {
   if (disposed) return;
-  engine.mouse.x = event.offsetX;
-  engine.mouse.y = event.offsetY;
+  engine.mouse.x = event.clientX;
+  engine.mouse.y = event.clientY;
   engine.mouse.in = true;
   syncHover();
 });
@@ -442,7 +453,7 @@ canvas.addEventListener('pointerleave', () => {
 canvas.addEventListener('pointerdown', event => {
   if (event.button !== 0 || !interactive()) return;
   canvas.focus();
-  const hit = engine.hit(event.offsetX, event.offsetY);
+  const hit = engine.hit(event.clientX, event.clientY);
   if (hit?.r.kind === Kind.Group) {
     if (!event.ctrlKey && host.sel.size) select(new Set()); // Control-click is a secondary click.
     return;
@@ -466,14 +477,14 @@ canvas.addEventListener('pointerdown', event => {
 });
 canvas.addEventListener('dblclick', event => {
   if (!interactive()) return;
-  const hit = engine.hit(event.offsetX, event.offsetY);
+  const hit = engine.hit(event.clientX, event.clientY);
   if (hit?.r.kind === Kind.Group) openGroup(hit.r, false);
   else if (hit && (hit.r.kind === Kind.Dir || hit.r.kind === Kind.DirLeaf)) post('navigate', { id: hit.r.target });
 });
 canvas.addEventListener('contextmenu', event => {
   event.preventDefault();
   if (!interactive()) return;
-  const hit = engine.hit(event.offsetX, event.offsetY);
+  const hit = engine.hit(event.clientX, event.clientY);
   if (hit?.r.kind === Kind.Group) return openGroup(hit.r, true);
   if (!hit || !isNodeId(hit.id)) return;
   if (!host.sel.has(hit.id)) select(new Set([hit.id]));
