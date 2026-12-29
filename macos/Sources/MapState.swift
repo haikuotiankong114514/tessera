@@ -22,15 +22,21 @@ struct MapState: Equatable {
   // serial, not the depth, to distinguish siblings and revisited levels.
   var level: UInt32 = 0
   var inLevel = false
+  var colorByAge = false
+  // Matches the UInt32 search ID in the binary layout header. The query
+  // itself and matching paths stay in the native process.
+  var searchID: UInt32 = 0
 
   static func matches(
-    _ body: [String: Any], generation: UInt32, view: UInt32, logical: Bool, level: UInt32 = 0
+    _ body: [String: Any], generation: UInt32, view: UInt32, logical: Bool, level: UInt32 = 0,
+    searchID: UInt32 = 0
   )
     -> Bool
   {
     body["generation"] as? UInt32 == generation && body["view"] as? UInt32 == view
       && body["logical"] as? Bool == logical
       && (body["level"] == nil ? level == 0 : body["level"] as? UInt32 == level)
+      && (body["searchID"] == nil ? searchID == 0 : body["searchID"] as? UInt32 == searchID)
   }
 
   fileprivate func payload(orderedSelection: [UInt32]) -> [String: Any] {
@@ -43,6 +49,8 @@ struct MapState: Equatable {
     if let filter { props["filter"] = filter }
     if level != 0 { props["level"] = level }
     if inLevel { props["inLevel"] = true }
+    if colorByAge { props["colorByAge"] = true }
+    if searchID != 0 { props["searchID"] = searchID }
     return props
   }
 }

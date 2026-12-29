@@ -20,6 +20,7 @@ import Foundation
     defer { try? fm.removeItem(at: root) }
     NSApplication.shared.setActivationPolicy(.prohibited)
     try testMapState()
+    try testSearchAndAge(in: root)
     try testMapBridge(in: root)
     try testSlowVolumeRefresh()
     try testListPaging(in: root)
@@ -34,6 +35,7 @@ import Foundation
       )
       return
     }
+    try testBatchRemoval(in: root)
     try testAccessSetup(in: root)
     let fixture = root.appendingPathComponent("fixture.txt")
     try Data(repeating: 1, count: 16001).write(to: fixture)
@@ -713,5 +715,124 @@ import Foundation
     resumed.cancelAccessSetup()
     assert(!resumed.accessSetupPresented && resumed.accessScope == .folders)
     assert(!preferences.bool(forKey: "tessera.fullDiskSetupPending.v2"))
+  }
+}
+
+extension NativeTests {
+  @MainActor static func testBatchRemoval(in root: URL) throws {
+    let fm = FileManager.default
+    let fixture = root.appendingPathComponent("batch-removal", isDirectory: true)
+    let base = fixture.appendingPathComponent("source", isDirectory: true)
+    let sink = fixture.appendingPathComponent("destination", isDirectory: true)
+    try fm.createDirectory(at: base, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: fixture) }
+    try fm.createDirectory(at: sink, withIntermediateDirectories: false)
+    let siblings = ["box-old", "box.copy", "box2"]
+    let denied = (1...8).map { "denied-\($0)" }
+    let files = siblings + denied + ["box/nested/file", "retry", "other", "keep/child",
+                                     "protected/victim", "one", "two"]
+    for path in files {
+      let url = base.appendingPathComponent(path)
+      try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data([1]).write(to: url)
+    }
+    // Always use a private destination, including on hosts with a real Trash.
+    let transfer: @Sendable (URL) throws -> URL? = { url in
+      let target = sink.appendingPathComponent(url.lastPathComponent)
+      try FileManager.default.moveItem(at: url, to: target)
+      return target
+    }
+    let deny: @Sendable (URL) throws -> URL? = { _ in
+      throw NSError(domain: "BatchRemovalTest", code: 1, userInfo: [
+        NSLocalizedDescriptionKey: "Denied by fixture\n" + String(repeating: "very long\n", count: 200)
+      ])
+    }
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.moveToTrash = transfer
+    store.listVisible = false
+    store.start(base)
+    try wait { store.status.done && !store.pollBusy }
+    store.monitor?.stop()
+    let core = store.handle!
+    func children(_ id: UInt32) throws -> [String: UInt32] {
+      let entries = try decode([Entry].self, ts_children(core.pointer, id, 0, false))
+      return Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0.id) })
+    }
+    let ids = try children(0)
+    let nested = try children(ids["box"]!)["nested"]!
+    let leaf = try children(nested)["file"]!
+    let keep = ids["keep"]!
+    let both = [keep, try children(keep)["child"]!]
+    let other = ids["other"]!
+    let parent = ids["protected"]!
+    let victim = try children(parent)["victim"]!
+
+    // A rejected descendant cannot be swept along by a valid parent.
+    let replacement = fixture.appendingPathComponent("replacement")
+    try Data([2]).write(to: replacement)
+    let victimURL = base.appendingPathComponent("protected/victim")
+    try fm.removeItem(at: victimURL)
+    try fm.moveItem(at: replacement, to: victimURL)
+    store.select([parent, victim])
+    store.remove(permanent: false)
+    assert(store.operation)
+    try wait { !store.operation }
+    assert(fm.fileExists(atPath: victimURL.path))
+    assert(store.notice?.contains("victim") == true && store.notice?.contains(reasonText("staleTarget")) == true)
+
+    // Replace the second file after preflight but before its final validation.
+    try Data([3]).write(to: replacement)
+    let second = base.appendingPathComponent("two")
+    store.moveToTrash = { url in
+      if url.lastPathComponent == "one" {
+        try FileManager.default.removeItem(at: second)
+        try FileManager.default.moveItem(at: replacement, to: second)
+      }
+      return try transfer(url)
+    }
+    store.select([ids["one"]!, ids["two"]!])
+    store.remove(permanent: false)
+    try wait { !store.operation }
+    assert(fm.fileExists(atPath: second.path) && fm.fileExists(atPath: sink.appendingPathComponent("one").path))
+    assert(store.notice?.contains("two") == true)
+
+    // Punctuation before '/' in byte order must not interrupt the subtree.
+    store.moveToTrash = { url in
+      try url.lastPathComponent == "retry" ? deny(url) : transfer(url)
+    }
+    let retry = ids["retry"]!
+    store.select([ids["box"]!, nested, leaf, retry] + siblings.map { ids[$0]! })
+    store.remove(permanent: false)
+    try wait { !store.operation }
+    assert(store.canUndo && store.selection == [retry])
+    assert(store.notice?.contains("retry") == true && store.notice?.contains("Denied by fixture") == true)
+    for path in siblings + ["box/nested/file"] {
+      assert(fm.fileExists(atPath: sink.appendingPathComponent(path).path))
+    }
+    store.moveToTrash = transfer
+    store.remove(permanent: false)
+    try wait { !store.operation }
+    assert(store.selection.isEmpty && fm.fileExists(atPath: sink.appendingPathComponent("retry").path))
+
+    store.moveToTrash = deny
+    store.select(denied.map { ids[$0]! })
+    store.remove(permanent: false)
+    try wait { !store.operation }
+    let summary = store.notice ?? ""
+    assert(store.selection.count == denied.count && summary.contains("denied-"))
+    assert(summary.count < 600 && summary.split(separator: "\n").count <= 5)
+
+    // Completion runs on the main queue, so these edits precede publication.
+    // Returning to the same IDs is a new choice too.
+    for returnToOriginal in [false, true] {
+      store.select(both)
+      store.remove(permanent: false)
+      assert(store.operation)
+      store.select([other])
+      if returnToOriginal { store.select(both) }
+      try wait { !store.operation }
+      assert(store.selection == (returnToOriginal ? Set(both) : [other]))
+    }
   }
 }

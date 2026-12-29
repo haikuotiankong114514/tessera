@@ -66,7 +66,8 @@ struct Treemap: NSViewRepresentable {
         lang: Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh-CN" : "en",
         active: store.active && !(web.window?.isMiniaturized ?? false),
         showStats: store.showRenderStatus, filter: store.categoryFilter,
-        level: store.mapLevel, inLevel: store.inMapLevel)
+        level: store.mapLevel, inLevel: store.inMapLevel,
+        colorByAge: store.colorByAge, searchID: store.searchID)
       let lastProps = updates.last
       if var props = updates.message(for: next) {
         if lastProps?.generation != next.generation ||
@@ -169,7 +170,7 @@ struct Treemap: NSViewRepresentable {
           web?.window?.isMiniaturized != true,
           MapState.matches(
             body, generation: store.generation, view: store.view, logical: store.logical,
-            level: store.mapLevel)
+            level: store.mapLevel, searchID: store.searchID)
         else { return }
       default: break
       }
@@ -271,6 +272,14 @@ struct Treemap: NSViewRepresentable {
           finish(urlSchemeTask, key: key, data: nil, mime: "text/plain", code: 409)
           return
         }
+        // A search can finish between JS issuing a request and the worker
+        // returning its layout. Do not present that race as an I/O failure.
+        let search = items.first { $0.name == "search" }
+        let searchID = store.searchID
+        guard search == nil ? searchID == 0 : UInt32(search?.value ?? "") == searchID else {
+          finish(urlSchemeTask, key: key, data: nil, mime: "text/plain", code: 412)
+          return
+        }
         let hidden = store.mapHiddenIDs
         let trace = store.showRenderStatus || diagnosticsFile != nil ? UInt64(value("trace")) : nil
         let session = diagnostics.session
@@ -290,6 +299,10 @@ struct Treemap: NSViewRepresentable {
           DispatchQueue.main.async {
             let received = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
             guard let self, let urlSchemeTask = self.tasks[key] else { return }
+            guard self.store.searchID == searchID else {
+              self.finish(urlSchemeTask, key: key, data: nil, mime: "text/plain", code: 412)
+              return
+            }
             guard self.store.generation == generation, self.store.mapLevel == token,
               !force || !data.isEmpty
             else {

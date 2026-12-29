@@ -5,11 +5,13 @@ import { FluentPainter, paintStyle, sizeFit } from './lib/treemap/paint';
 import { fluentMotion, fluentLayout } from './lib/treemap/motion';
 import { makeTheme } from './lib/theme';
 import { makeColoring } from './lib/coloring';
+import { AGE_EDGES } from './lib/age';
+import { FramePacing } from './lib/treemap/pacing';
 import { decodeLayout, isNodeId, Kind, NONE, Note, type Rect } from './lib/backend/codec';
 import { groupName, setLang, t } from './lib/i18n.svelte';
 
 type State = { generation: number; view: number; logical: boolean; scanning: boolean; ready: boolean; rev: number;
-  level?: number; inLevel?: boolean;
+  level?: number; inLevel?: boolean; colorByAge?: boolean; searchID?: number;
   scheme: 'light' | 'dark'; accent: string; selection: number[]; reduced: boolean; lang: string; active: boolean; showStats: boolean; traceLayouts?: boolean; filter?: number };
 type HostWindow = Window & { webkit?: { messageHandlers: { tessera: { postMessage(value: unknown): void } } }; tessera?: unknown };
 const win = window as HostWindow;
@@ -20,7 +22,7 @@ const tip = document.querySelector<HTMLDivElement>('#tip')!;
 let state: State | null = null;
 const initialTheme = makeTheme('light', null);
 const host: EngineHost & { sel: Set<number> } = {
-  sel: new Set<number>(), hoverId: null, filter: null, coloring: makeColoring('type', initialTheme, []),
+  sel: new Set<number>(), hoverId: null, filter: null, coloring: makeColoring('type', initialTheme, AGE_EDGES),
   hits: false, scanning: false, reduced: false, theme: initialTheme,
 };
 const font = '-apple-system, system-ui, sans-serif';
@@ -47,6 +49,10 @@ let pending: MotionKind | null = null;
 let disposed = false;
 let layoutSerial = 0;
 let appliedSerial = -1;
+// A search changes the hit bytes, not geometry. Keep the current map usable
+// while fetching fresh hits, even if the search is cleared before it returns.
+let searchEpoch = 0;
+let pendingHits = false;
 let lastSelected: number | null = null;
 const metrics = { requests: 0, layoutBytes: 0, decodedMs: [] as number[], roundTripMs: [] as number[], errors: [] as string[] };
 type LayoutTrace = {
@@ -65,6 +71,8 @@ type Phase = 'resize' | 'hover' | 'selection' | 'filter' | 'layout';
 type FrameMark = { phase: Phase; at: number };
 type FrameSample = { phase: Phase; waitMs?: number; intervalMs?: number };
 const frameTrace: FrameSample[] = [];
+let frameHead = 0;
+let pacing: FramePacing | undefined;
 let frameSession = 0;
 let trigger: FrameMark | null = null;
 let continuing: FrameMark | null = null;
@@ -74,6 +82,7 @@ function markFrame(phase: Phase) {
   if (engine.onFrame && !trigger) trigger = { phase, at: performance.now() };
 }
 function recordFrame(now: number, continues: boolean) {
+  pacing?.frame(now, continues, engine.lastDrawMs);
   const phase = trigger?.phase ?? continuing?.phase;
   if (!phase) return;
   const sample: FrameSample = { phase };
@@ -81,16 +90,21 @@ function recordFrame(now: number, continues: boolean) {
   if (trigger && now >= trigger.at) sample.waitMs = now - trigger.at;
   if (continuing && now > continuing.at) sample.intervalMs = now - continuing.at;
   if (sample.waitMs !== undefined || sample.intervalMs !== undefined) {
-    if (frameTrace.length >= 600) frameTrace.shift();
-    frameTrace.push(sample);
+    if (frameTrace.length < 600) frameTrace.push(sample);
+    else {
+      frameTrace[frameHead] = sample;
+      frameHead = (frameHead + 1) % frameTrace.length;
+    }
   }
   continuing = continues ? { phase, at: now } : null;
   trigger = null;
 }
 function observeFrames() {
   const enabled = !disposed && state?.active && state.ready && tracing(state) && !document.hidden;
+  if (enabled) pacing ??= new FramePacing();
   if (!!engine.onFrame === !!enabled) return;
   frameSession++;
+  pacing?.endBurst();
   trigger = continuing = null;
   engine.onFrame = enabled ? recordFrame : null;
 }
@@ -99,7 +113,8 @@ document.addEventListener('visibilitychange', observeFrames);
 function post(action: string, extra: object = {}) {
   if (!disposed) win.webkit?.messageHandlers.tessera.postMessage({
     action, generation: state?.generation ?? 0,
-    ...(state && { view: state.view, logical: state.logical, level: state.level ?? 0 }), ...extra,
+    ...(state && { view: state.view, logical: state.logical, level: state.level ?? 0 }),
+    ...(state?.searchID ? { searchID: state.searchID } : {}), ...extra,
   });
 }
 function interactive() {
@@ -180,7 +195,9 @@ async function pump() {
   const session = traceSession;
   const frameEpoch = frameSession;
   const serial = layoutSerial;
-  const force = appliedSerial !== serial;
+  const search = capture.searchID ?? 0;
+  const epoch = searchEpoch;
+  const force = appliedSerial !== serial || pendingHits;
   const started = performance.now();
   const trace: LayoutTrace | null = tracing(capture) ? {
     id: ++traceId, generation: capture.generation, view: capture.view,
@@ -188,11 +205,24 @@ async function pump() {
     roundTripMs: 0, decodedMs: 0, applyMs: 0,
   } : null;
   // Serial covers generation, directory, level, size mode, language, viewport and disposal.
-  const stale = () => serial !== layoutSerial;
+  const stale = () => serial !== layoutSerial || epoch !== searchEpoch;
+  // Retry once on a quiet viewport. Any newer request cancels this timer.
+  function retry() {
+    if (pending || retriedSerial === serial || !state?.active || !state.ready) return;
+    retriedSerial = serial;
+    retryTimer = window.setTimeout(() => {
+      if (!stale() && state?.active && state.ready) request('instant');
+    }, 250);
+  }
+  function staleSearch() {
+    if (trace) trace.outcome = 'stale';
+    pendingHits = true;
+    retry();
+  }
   try {
     const query = new URLSearchParams({
       generation: String(capture.generation), view: String(capture.view),
-      level: String(capture.level ?? 0),
+      level: String(capture.level ?? 0), search: String(search),
       width: String(engine.W), height: String(engine.H),
       logical: String(capture.logical), force: String(force),
     });
@@ -201,6 +231,7 @@ async function pump() {
     const response = await fetch(`tessera://app/layout?${query}`);
     if (trace) trace.status = response.status;
     if (stale()) return;
+    if (response.status === 412 || (response.status === 204 && pendingHits)) return staleSearch();
     if (response.status === 204) {
       if (trace) trace.outcome = 'unchanged';
       // A scan can finish with 204 after applying an empty 200 while
@@ -221,10 +252,14 @@ async function pump() {
       clearHover();
       return;
     }
+    // Rust can finish a newer search before the main thread publishes it.
+    if (layout.search !== search) return staleSearch();
     const decoded = performance.now();
     const observe = trace && session === traceSession && frameEpoch === frameSession && engine.onFrame;
     if (observe) markFrame('layout');
     engine.apply(layout, kind);
+    host.hits = search !== 0;
+    pendingHits = false;
     if (trace) {
       trace.roundTripMs = received - started;
       trace.decodedMs = decoded - received;
@@ -253,14 +288,7 @@ async function pump() {
     if (metrics.errors.length >= 100) metrics.errors.shift();
     metrics.errors.push(text);
     post('error', { message: text });
-    // A failed first request has no usable geometry. Retry once on a quiet
-    // viewport. Navigation, resizing or another request supersedes this timer.
-    if (force && !pending && retriedSerial !== serial && state.active && state.ready) {
-      retriedSerial = serial;
-      retryTimer = window.setTimeout(() => {
-        if (!stale() && state?.active && state.ready && appliedSerial !== serial) request('instant');
-      }, 250);
-    }
+    if (force) retry();
   } finally {
     if (trace && !disposed && session === traceSession) {
       if (stale()) trace.outcome = 'stale';
@@ -470,7 +498,7 @@ canvas.addEventListener('keydown', event => {
 function appearance() {
   if (!state) return;
   host.theme = makeTheme(state.scheme, { light: state.accent, dark: state.accent });
-  host.coloring = makeColoring('type', host.theme, []);
+  host.coloring = makeColoring(state.colorByAge ? 'age' : 'type', host.theme, AGE_EDGES);
   host.reduced = state.reduced;
   document.documentElement.style.colorScheme = state.scheme;
   engine.painter.reset();
@@ -485,6 +513,8 @@ win.tessera={
       traceSession++;
       layoutTrace.length = 0;
       frameTrace.length = 0;
+      frameHead = 0;
+      pacing = undefined;
       trigger = continuing = null;
     }
     observeFrames();
@@ -493,7 +523,15 @@ win.tessera={
     const changed = !old || old.generation !== next.generation || levelChanged || languageChanged ||
       old.view !== next.view || old.logical !== next.logical;
     const selectionChanged = !old || !sameSelection(old.selection, next.selection);
-    const filterChanged = old?.filter !== next.filter;
+    const colorChanged = !!old?.colorByAge !== !!next.colorByAge;
+    const searchChanged = (old?.searchID ?? 0) !== (next.searchID ?? 0);
+    const filterChanged = old?.filter !== next.filter || colorChanged || (searchChanged && host.hits);
+    if (searchChanged) {
+      searchEpoch++;
+      retriedSerial = -1;
+      pendingHits = true;
+      host.hits = false;
+    }
     const overlayChanged = !changed && (selectionChanged || filterChanged);
     if (overlayChanged) markFrame(filterChanged ? 'filter' : 'selection');
     if (selectionChanged) {
@@ -520,8 +558,9 @@ win.tessera={
       engine.apply({ view: next.view, rev: next.rev, bytesPerPx: 0, search: 0, rects: [] }, 'instant');
     }
     if (changed || old?.scanning !== next.scanning) updateMessage();
-    if (!old || languageChanged || old.scheme !== next.scheme || old.accent !== next.accent || old.reduced !== next.reduced) appearance();
-    const needsLayout = changed || old.rev !== next.rev || old.scanning !== next.scanning ||
+    if (!old || languageChanged || colorChanged || old.scheme !== next.scheme
+        || old.accent !== next.accent || old.reduced !== next.reduced) appearance();
+    const needsLayout = changed || searchChanged || old.rev !== next.rev || old.scanning !== next.scanning ||
       (!old.ready && next.ready) || (!old.active && next.active);
     if (needsLayout) request(changed ? 'instant' : 'live');
     // An unchanged or failed layout never calls engine.apply(). Paint the
@@ -530,7 +569,9 @@ win.tessera={
   },
   measure() {
     return {
-      ...metrics, layoutTrace: layoutTrace.slice(), frameTrace: frameTrace.slice(),
+      ...metrics, layoutTrace: layoutTrace.slice(),
+      frameTrace: frameTrace.slice(frameHead).concat(frameTrace.slice(0, frameHead)),
+      ...(pacing && { pacing: pacing.snapshot() }),
       stats: { ...engine.stats }, webgl: engine.stats.gpu, width: innerWidth, height: innerHeight,
       dpr: devicePixelRatio, userAgent: navigator.userAgent,
     };
@@ -547,7 +588,9 @@ win.tessera={
   },
 };
 engine.onStats = stats => {
-  if (state?.showStats) post('render-status', { stats: { ...stats } });
+  if (state?.showStats) post('render-status', {
+    stats: { ...stats, lastWindowFps: pacing?.lastWindowFps ?? 0 },
+  });
 };
 watchScale();
 resize();

@@ -84,6 +84,21 @@ extension NativeTests {
     coordinator.diagnostics.reset()
     try wait { oldSession.done }
     assert(coordinator.diagnostics.samples.isEmpty)
+    store.setSearchText("map-private", immediately: true)
+    try wait { store.listTotal == 1 }
+    let search = store.searchID
+    let oldQuery = send(7, force: true)
+    assert(oldQuery.code == 412 && oldQuery.done && oldQuery.body.isEmpty)
+    let hit = LayoutTask("generation=\(generation)&view=0&logical=false&width=800&height=500"
+      + "&force=true&search=\(search)")
+    coordinator.serve(hit)
+    try wait { hit.done }
+    assert(hit.code == 200 && !hit.body.isEmpty)
+    let inFlight = LayoutTask(hit.request.url!.query!)
+    coordinator.serve(inFlight)
+    store.setSearchText("")
+    try wait { inFlight.done }
+    assert(inFlight.code == 412 && inFlight.body.isEmpty)
     let stale = send(6, force: true)
     store.generation &+= 1
     try wait { stale.done }

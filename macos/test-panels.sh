@@ -22,7 +22,7 @@ done
 xcrun swiftc -parse-as-library -swift-version 5 -Onone \
   -module-cache-path "${SWIFT_MODULE_CACHE_PATH:-$TEST/cache}" \
   -import-objc-header macos/include/TesseraCore.h "${sources[@]}" macos/Tests/PanelTests.swift \
-  -L "$TESSERA_PANEL_LIB" -ltessera_macos -framework Cocoa -framework SwiftUI -framework WebKit \
+  -L "$TESSERA_PANEL_LIB" -ltessera_macos -framework Cocoa -framework SwiftUI -framework Quartz -framework WebKit \
   -framework CoreServices -framework Security -framework SystemConfiguration -liconv \
   -o "$TEST/panel-tests"
 "$TEST/panel-tests"

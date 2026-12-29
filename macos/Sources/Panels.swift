@@ -8,14 +8,26 @@ struct NativePanels<Map: View>: NSViewControllerRepresentable {
   let inspectorVisible: Bool
   let map: Map
 
-  @MainActor final class Coordinator {
+  @MainActor final class Coordinator: NSObject {
     var files: NSSplitViewItem?
     var details: NSSplitViewItem?
-    var filesWidth: CGFloat = 210
-    var detailsWidth: CGFloat = 210
+    let browser: BrowserPreferences
+    var changingPanes = false
+
+    init(_ browser: BrowserPreferences) { self.browser = browser }
+
+    @objc func didResize(_ notification: Notification) {
+      guard !changingPanes else { return }
+      if let width = files?.viewController.view.bounds.width, width >= 210 {
+        browser.filesWidth = width
+      }
+      if let width = details?.viewController.view.bounds.width, width >= 210 {
+        browser.detailsWidth = width
+      }
+    }
   }
 
-  func makeCoordinator() -> Coordinator { Coordinator() }
+  func makeCoordinator() -> Coordinator { Coordinator(store.browser) }
 
   func makeNSViewController(context: Context) -> NSSplitViewController {
     let split = NSSplitViewController()
@@ -26,6 +38,8 @@ struct NativePanels<Map: View>: NSViewControllerRepresentable {
     let center = NSSplitViewItem(viewController: host)
     center.minimumThickness = 280
     split.addSplitViewItem(center)
+    NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.didResize(_:)),
+      name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
     return split
   }
 
@@ -43,23 +57,23 @@ struct NativePanels<Map: View>: NSViewControllerRepresentable {
 
   func updateNSViewController(_ split: NSSplitViewController, context: Context) {
     let c = context.coordinator
+    c.changingPanes = true
+    defer { c.changingPanes = false }
     if !listVisible, let item = c.files {
-      c.filesWidth = item.viewController.view.bounds.width
       split.removeSplitViewItem(item)
       c.files = nil
     }
     if !inspectorVisible, let item = c.details {
-      c.detailsWidth = item.viewController.view.bounds.width
       split.removeSplitViewItem(item)
       c.details = nil
     }
     if listVisible, c.files == nil {
-      let item = panel(FileList(store: store), width: c.filesWidth, maximum: 380)
+      let item = panel(FileList(store: store), width: c.browser.filesWidth, maximum: 380)
       split.insertSplitViewItem(item, at: 0)
       c.files = item
     }
     if inspectorVisible, c.details == nil {
-      let item = panel(Inspector(store: store), width: c.detailsWidth, maximum: 300)
+      let item = panel(Inspector(store: store), width: c.browser.detailsWidth, maximum: 300)
       split.addSplitViewItem(item)
       c.details = item
     }

@@ -37,8 +37,118 @@ extension NativeTests {
     assert(!store.selectionSnapshot.needsConfirmation(permanent: false))
   }
 
+  @MainActor static func testBrowserPreferences() {
+    let name = "Tessera-browser-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    defaults.set("unrelated", forKey: "other")
+    let first = Store(volumeReader: { ([], []) }, browserDefaults: defaults)
+    defer { first.close() }
+    first.setLogical(true)
+    first.setColorByAge(true)
+    first.listVisible = true
+    first.inspectorVisible = false
+    first.browser.filesWidth = 292
+    first.browser.detailsWidth = 288
+    first.setListSort(.modifiedAscending)
+    let restored = Store(volumeReader: { ([], []) }, browserDefaults: defaults)
+    defer { restored.close() }
+    assert(restored.logical && restored.colorByAge && restored.listVisible && !restored.inspectorVisible)
+    assert(restored.listSort == .modifiedAscending && restored.browser.filesWidth == 292)
+    assert(restored.browser.detailsWidth == 288)
+    let isolated = BrowserPreferences(nil)
+    assert(!isolated.listVisible && isolated.inspectorVisible && !isolated.colorByAge)
+    assert(isolated.listSort == .sizeDescending && !isolated.logical)
+    restored.browser.filesWidth = .nan
+    restored.browser.detailsWidth = 2000
+    assert(restored.browser.filesWidth == 210 && restored.browser.detailsWidth == 300)
+    restored.resetBrowserPreferences()
+    let reset = BrowserPreferences(defaults)
+    assert(reset.filesWidth == 210 && reset.detailsWidth == 210)
+    assert(!reset.logical && !reset.listVisible && reset.inspectorVisible && !reset.colorByAge)
+    assert(reset.listSort == .sizeDescending && defaults.string(forKey: "other") == "unrelated")
+  }
+
+  @MainActor static func testQuickLook(in root: URL) throws {
+    let fm = FileManager.default
+    let folder = root.appendingPathComponent("quick-look", isDirectory: true)
+    let sub = folder.appendingPathComponent("sub", isDirectory: true)
+    try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: folder) }
+    let one = folder.appendingPathComponent("first.txt"), two = folder.appendingPathComponent("last.txt")
+    try Data([1]).write(to: one)
+    try Data([2]).write(to: two)
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.start(folder)
+    try wait { store.status.done }
+    store.monitor?.stop()
+    let core = store.handle!
+    let children = try decode([Entry].self, ts_children(core.pointer, 0, 0, false))
+    let first = children.first { $0.name == "first.txt" }!
+    let last = children.first { $0.name == "last.txt" }!
+    let dir = children.first { $0.dir }!
+    assert(PreviewFile(dir) == nil)
+    func altered(_ entry: Entry, path: String, flags: UInt16) throws -> Entry {
+      var value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(entry)) as! [String: Any]
+      value["pathBytes"] = Array(path.utf8)
+      value["flags"] = flags
+      return try JSONDecoder().decode(Entry.self, from: JSONSerialization.data(withJSONObject: value))
+    }
+    let cloud = try altered(first, path: first.path, flags: 32)
+    assert(PreviewFile(cloud) == nil)
+    let alias = root.appendingPathComponent("link")
+    try fm.createSymbolicLink(at: alias, withDestinationURL: folder)
+    defer { try? fm.removeItem(at: alias) }
+    let linked = try altered(first, path: alias.appendingPathComponent(first.name).path, flags: 0)
+    assert(PreviewFile(linked) == nil, "a symlink in a parent must not bypass inode verification")
+
+    var presented = [String]()
+    weak var opened: PreviewFile?
+    let session = PreviewSession { file in
+      opened = file
+      if let file {
+        assert(file.reference.isFileReferenceURL())
+        presented.append(file.name)
+      }
+    }
+    defer { session.close() }
+    store.select([first.id, last.id])
+    session.toggle(store)
+    assert(!session.active && !store.canQuickLook)
+    store.select([first.id])
+    let gate = DispatchSemaphore(value: 0)
+    store.worker.async { _ = gate.wait(timeout: .now() + 15) }
+    session.toggle(store)
+    store.select([last.id])
+    session.update(store)
+    gate.signal()
+    try wait { opened?.name == last.name }
+    assert(presented == [last.name])
+    try fm.removeItem(at: two)
+    try wait { !session.active && opened == nil }
+    store.select([first.id])
+    try wait { store.selected?.id == first.id }
+    session.toggle(store)
+    try wait { opened?.name == first.name }
+    let ref = opened!.reference
+    try Data([3]).write(to: one, options: .atomic)
+    try wait { !session.active && opened == nil }
+    assert(PreviewFile(first) == nil && ref.filePathURL == nil)
+    let stale = try altered(last, path: one.path, flags: 0)
+    assert(PreviewFile(stale) == nil)
+    session.toggle(store)
+    store.rescan()
+    session.update(store)
+    assert(!session.active)
+    try wait { store.status.done }
+    assert(presented == [last.name, first.name])
+  }
+
   @MainActor static func testFileList(in root: URL) throws {
     testSelectionSnapshot()
+    testBrowserPreferences()
+    try testQuickLook(in: root)
     let fm = FileManager.default
     let folder = root.appendingPathComponent("table", isDirectory: true)
     let sub = folder.appendingPathComponent("inside", isDirectory: true)
@@ -323,6 +433,38 @@ extension NativeTests {
     _ = cell(212)
     wheel(-1, .began)
     assert(!store.listLoading)
+
+    // Sorting applies to the full ranked result, including all pages.
+    let menu = (table.enclosingScrollView!.superview as! FileList.ListView).sort
+    for mode in ListSort.allCases {
+      assert(menu.selectItem(withTag: Int(mode.rawValue)))
+      assert(menu.sendAction(menu.action, to: menu.target))
+      try wait { !store.listLoading }
+      layout()
+      assert(store.listSort == mode && store.entries.count == 213)
+      assert(store.selection == [selectedID] && table.selectedRowIndexes.count == 1)
+      assert(store.entries[table.selectedRow].id == selectedID)
+      if mode == .sizeAscending {
+        assert(store.entries.map(\.logical) == store.entries.map(\.logical).sorted())
+      } else if mode == .modifiedAscending {
+        assert(table.rowHeight > 24 && store.entries.first?.modified != nil)
+      }
+    }
+    store.setListSort(.sizeDescending)
+    try wait { !store.listLoading }
+    layout()
+    assert(menu.selectedTag() == Int(ListSort.sizeDescending.rawValue) && table.rowHeight == 24)
+    store.listVisible = false
+    store.setSearchText("item-", immediately: true)
+    try wait { store.searchID != 0 && !store.listLoading && !store.entries.isEmpty }
+    layout()
+    assert(!store.listVisible && store.showFileList && table.rowHeight > 24)
+    assert(store.entries.first?.path != nil && cell(0).toolTip == store.entries.first?.path)
+    table.selectRowIndexes([0], byExtendingSelection: false)
+    assert(store.selection == [store.entries[0].id])
+    store.setSearchText("")
+    assert(!store.showFileList && store.entries.isEmpty && store.selection.isEmpty)
+    store.listVisible = true
 
     // An old gesture must not carry into the next scan. A fresh request can
     // still be cancelled immediately on window close.

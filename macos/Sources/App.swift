@@ -3,13 +3,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @main struct TesseraApp: App {
-  @StateObject private var store = Store(requireAccessSetup: true)
+  @StateObject private var store = Store(requireAccessSetup: true, browserDefaults: .standard)
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
   var body: some Scene {
     Window("Tessera for Mac", id: "main") {
       Content(store: store)
         .frame(minWidth: 900, minHeight: 560)
         .background(TouchBarAnchor(store: store).frame(width: 0, height: 0))
+        .background(QuickLookAnchor(store: store).frame(width: 0, height: 0))
         .onAppear {
           delegate.store = store
           NSApp.isAutomaticCustomizeTouchBarMenuItemEnabled = true
@@ -38,8 +39,10 @@ import UniformTypeIdentifiers
             .disabled(!store.canUndo)
         }
         CommandGroup(after: .pasteboard) {
-          Button(tr("Copy Paths", "复制路径")) { store.copyPaths() }.keyboardShortcut("c").disabled(
-            store.selection.isEmpty)
+          Button(tr("Copy Paths", "复制路径")) { store.copyPaths() }
+            .keyboardShortcut("c", modifiers: [.command, .option]).disabled(store.selection.isEmpty)
+          Button(tr("Search Entire Scan", "搜索全部扫描结果")) { store.focusSearch &+= 1 }
+            .keyboardShortcut("f").disabled(store.root == nil)
         }
         CommandMenu(tr("Navigate", "前往")) {
           Button(tr("Back", "返回")) { store.goBack() }.keyboardShortcut("[").disabled(
@@ -49,6 +52,7 @@ import UniformTypeIdentifiers
           Button(tr("Up One Level", "上一级")) { store.goUp() }
             .keyboardShortcut(.upArrow).disabled(!store.canGoUp)
           Divider()
+          Button(tr("Quick Look", "快速查看")) { store.toggleQuickLook() }.disabled(!store.canQuickLook)
           Button(tr("Show in Finder", "在 Finder 中显示")) { store.reveal() }.keyboardShortcut(
             "r", modifiers: [.command, .shift]
           ).disabled(store.selected == nil)
@@ -66,8 +70,10 @@ import UniformTypeIdentifiers
         }
         CommandGroup(after: .toolbar) {
           Toggle(tr("Show File List", "显示文件列表"), isOn: $store.listVisible).keyboardShortcut(
-            "l", modifiers: [.command, .option])
+            "l", modifiers: [.command, .option]).disabled(store.isSearching)
           Toggle(tr("Show Inspector", "显示检查器"), isOn: $store.inspectorVisible).keyboardShortcut("i")
+          Toggle(tr("Color by File Age", "按修改时间着色"), isOn: Binding(
+            get: { store.colorByAge }, set: store.setColorByAge))
         }
         CommandGroup(replacing: .help) {
           Toggle(tr("Show Rendering Diagnostics", "显示渲染诊断"), isOn: $store.showRenderStatus)
@@ -88,10 +94,21 @@ import UniformTypeIdentifiers
           tr(
             "Performance-first disk analysis. Files and scan results stay on your Mac.",
             "性能优先的磁盘分析工具。文件与扫描结果保留在本机。"))
-        Text(
-          tr(
-            "Language and appearance follow macOS. Size mode can be changed in the toolbar.",
-            "语言和外观跟随 macOS，可在工具栏切换大小计算方式。"))
+        Form {
+          Picker(tr("Size", "大小"), selection: Binding(get: { store.logical }, set: store.setLogical)) {
+            Text(tr("Allocated", "已分配空间")).tag(false)
+            Text(tr("Logical", "逻辑大小")).tag(true)
+          }
+          ColorModePicker(store: store)
+          Picker(tr("Sort by", "排序"), selection: Binding(get: { store.listSort }, set: store.setListSort)) {
+            ForEach(ListSort.allCases, id: \.self) { Text($0.label).tag($0) }
+          }
+          Toggle(tr("Show File List", "显示文件列表"), isOn: $store.listVisible)
+          Toggle(tr("Show Inspector", "显示检查器"), isOn: $store.inspectorVisible)
+        }
+        Text(tr("View settings are saved automatically. Search text and selections are never saved.",
+                "自动记住视图设置，不保存搜索词和选区。")).font(.caption).foregroundStyle(.secondary)
+        Button(tr("Restore View Defaults", "恢复默认视图设置")) { store.resetBrowserPreferences() }
         Button(tr("Check for Updates…", "检查更新…")) {
           NSWorkspace.shared.open(
             URL(string: "https://github.com/haikuotiankong114514/tessera/releases")!)
@@ -170,6 +187,63 @@ import UniformTypeIdentifiers
   }
 }
 
+private struct ColorModePicker: View {
+  @ObservedObject var store: Store
+  var body: some View {
+    Picker(tr("Color by", "着色方式"),
+           selection: Binding(get: { store.colorByAge }, set: store.setColorByAge)) {
+      Text(tr("File Type", "文件类型")).tag(false)
+      Text(tr("File Age", "修改时间")).tag(true)
+    }
+  }
+}
+
+private struct SearchBar: View {
+  @ObservedObject var store: Store
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    HStack(spacing: 10) {
+      HStack(spacing: 5) {
+        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+        TextField(tr("Search entire scan", "搜索全部扫描结果"), text: Binding(
+          get: { store.searchText }, set: { store.setSearchText($0) }))
+          .textFieldStyle(.plain).focused($focused)
+          .onSubmit { store.setSearchText(store.searchText, immediately: true) }
+          .onExitCommand {
+            if store.searchText.isEmpty { focused = false }
+            else { store.setSearchText("") }
+          }
+          .onChange(of: store.focusSearch) { _, _ in focused = true }
+        if !store.searchText.isEmpty {
+          Button { store.setSearchText("") } label: {
+            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+          }.buttonStyle(.plain).accessibilityLabel(tr("Clear search", "清空搜索"))
+        } else {
+          Text("⌘F").foregroundStyle(.tertiary).font(.caption)
+        }
+      }.padding(.horizontal, 8).padding(.vertical, 5)
+        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(focused ? Color.accentColor : .clear))
+      Menu {
+        Text(tr("Search examples", "点击试用搜索条件"))
+        ForEach([">1GB", ".zip >500MB", ">6mo", ".mov >1GB >1y", ".pdf <7d"], id: \.self) { query in
+          Button(query) { store.setSearchText(query, immediately: true); focused = true }
+        }
+        Divider()
+        Text(tr("Use quotes for phrases. 1GB = 1,024 MB. 1mo = 30 days.",
+                "短语可加双引号。1GB = 1,024 MB，1mo = 30 天。"))
+      } label: {
+        Image(systemName: "questionmark.circle")
+      }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel(tr("Search examples", "搜索示例"))
+      Divider().frame(height: 16)
+      ColorModePicker(store: store).pickerStyle(.segmented).labelsHidden().fixedSize()
+        .help(tr("Color tiles by file type or time since modification", "按文件类型或距上次修改的时间着色"))
+    }.padding(.horizontal, 14).padding(.vertical, 7)
+  }
+}
+
 struct Content: View {
   @ObservedObject var store: Store
   var body: some View {
@@ -245,10 +319,12 @@ struct Content: View {
               .foregroundStyle(.secondary)
           }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+          SearchBar(store: store)
+          Divider()
           HStack(spacing: 6) {
             MapBreadcrumbs(store)
             Spacer()
-            if store.listVisible {
+            if store.showFileList {
               HStack(spacing: 8) {
                 if store.listLoadFailed {
                   Button(tr("Retry", "重试")) { store.retryList() }
@@ -256,7 +332,8 @@ struct Content: View {
                     .accessibilityLabel(tr("Retry loading files", "重新加载文件列表"))
                 }
                 if store.selection.isEmpty {
-                  Text(store.listProgress).foregroundStyle(.secondary)
+                  Text(store.listProgress).foregroundStyle(store.searchError == nil ? Color.secondary : Color.orange)
+                    .help(store.listProgress)
                 } else {
                   ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
@@ -274,7 +351,7 @@ struct Content: View {
           }.font(.callout).padding(.horizontal, 14).padding(.vertical, 9)
           Divider()
           NativePanels(
-            store: store, listVisible: store.listVisible, inspectorVisible: store.inspectorVisible,
+            store: store, listVisible: store.showFileList, inspectorVisible: store.inspectorVisible,
             map: Treemap(store: store).accessibilityLabel(
               tr(
                 "Disk usage treemap. Use Show File List for accessible navigation.",
@@ -299,6 +376,11 @@ struct Content: View {
               }
             }
             if store.showRenderStatus, let stats = store.renderStatus {
+              if let fps = stats.lastWindowFps, fps > 0 {
+                Text("\(fps, specifier: "%.1f") FPS").monospacedDigit()
+                  .help(tr("Most recent full second of continuous animation",
+                           "最近一个完整的连续动画秒内测得的帧率"))
+              }
               Text(
                 "\(stats.gpu ? "WebGL2 · GPU" : "Canvas 2D") · \(stats.frameMs, specifier: "%.1f") ms · \(stats.rects) tiles"
               )
@@ -377,7 +459,8 @@ struct Content: View {
           store.listVisible.toggle()
         } label: {
           Image(systemName: "list.bullet")
-        }.help(tr("Toggle File List", "切换文件列表"))
+        }.disabled(store.isSearching).help(store.isSearching
+          ? tr("Clear search to hide results", "清空搜索后可以隐藏列表") : tr("Toggle File List", "切换文件列表"))
         Button {
           store.inspectorVisible.toggle()
         } label: {
@@ -401,6 +484,27 @@ struct Content: View {
 }
 struct Inspector: View {
   @ObservedObject var store: Store
+  @Environment(\.colorScheme) private var scheme
+
+  // The five default age bands and file categories use the renderer's
+  // tones in app/src/lib/theme.ts for both appearances.
+  private func swatch(_ index: Int) -> Color {
+    let colors: [Int]
+    switch (store.colorByAge, scheme) {
+    case (true, .dark): colors = [0x872c2e, 0x7a2d57, 0x633571, 0x463e7a, 0x0d4774]
+    case (true, _): colors = [0xe99e9f, 0xde9fc1, 0xcca6d7, 0xb3addf, 0x85b4da]
+    case (false, .dark):
+      colors = [0x605f8b, 0x5c4778, 0x0d667a, 0x910d5f, 0x833c17, 0x3b4c97,
+                0x0f595c, 0x385910, 0x78640d, 0x432862, 0x545151, 0x4a5457]
+    default:
+      colors = [0xc9c8ec, 0xc5b5dd, 0x85cedf, 0xf285c8, 0xe6ab8c, 0xabb8f6,
+                0x86c3c5, 0xa8c387, 0xddcc85, 0xb19bca, 0xbfbdbc, 0xb7bfc1]
+    }
+    guard colors.indices.contains(index) else { return .secondary }
+    let rgb = colors[index]
+    return Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                 blue: Double(rgb & 255) / 255)
+  }
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
@@ -436,6 +540,8 @@ struct Inspector: View {
             Text(reasonText(lock)).font(.caption).foregroundStyle(.secondary)
           }
           Button(tr("Show in Finder", "在 Finder 中显示")) { store.reveal() }
+          Button(tr("Quick Look", "快速查看")) { store.toggleQuickLook() }
+            .disabled(!store.canQuickLook).help(tr("Press Space to preview", "按空格键预览"))
           Button(tr("Move to Trash", "移入废纸篓")) { store.remove(permanent: false) }.disabled(
             !store.canDelete || entry.lockReason != nil)
         } else {
@@ -451,28 +557,34 @@ struct Inspector: View {
                 "APFS 克隆、共享空间、快照与无权限目录会使文件统计不同于卷占用。移入废纸篓不会立即释放对应空间。")
             ).font(.caption).foregroundStyle(.secondary)
           }
-          if !store.categories.isEmpty {
+          Text(tr("Select a tile to inspect its size and location.", "选择图块可查看大小和文件位置。")).font(
+            .callout
+          ).foregroundStyle(.secondary)
+        }
+        if !store.categories.isEmpty {
             Divider()
-            Text(tr("File Types", "文件类型")).font(.headline)
+            Text(store.colorByAge ? tr("Time Since Modified", "距上次修改") : tr("File Types", "文件类型"))
+              .font(.headline)
             ForEach(store.categories) { category in
               Button {
                 store.setCategory(category.id)
               } label: {
                 HStack {
-                  Image(
-                    systemName: store.categoryFilter == category.id
-                      ? "line.3.horizontal.decrease.circle.fill" : "circle"
-                  ).foregroundStyle(.tint)
-                  Text(category.label)
+                  Circle().fill(swatch(category.id)).frame(width: 12, height: 12)
+                    .overlay(Circle().stroke(.secondary.opacity(0.5)))
+                  Text(store.colorByAge ? category.ageLabel : category.label)
+                  if store.categoryFilter == category.id { Image(systemName: "checkmark") }
                   Spacer()
                   Text(sizeText(category.bytes)).monospacedDigit().foregroundStyle(.secondary)
                 }
               }.buttonStyle(.plain).font(.caption)
+                .accessibilityAddTraits(store.categoryFilter == category.id ? .isSelected : [])
             }
-          }
-          Text(tr("Select a tile to inspect its size and location.", "选择图块可查看大小和文件位置。")).font(
-            .callout
-          ).foregroundStyle(.secondary)
+            if store.colorByAge {
+              Text(tr("Approximate ages. Folder colors use a size-weighted average.",
+                      "时间为估算值。文件夹颜色按文件大小加权平均。"))
+                .font(.caption).foregroundStyle(.secondary)
+            }
         }
       }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
     }.background(.background)

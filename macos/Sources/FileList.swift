@@ -32,8 +32,32 @@ struct FileList: NSViewRepresentable {
 
   func makeCoordinator() -> Coordinator { Coordinator(store) }
 
-  func makeNSView(context: Context) -> NSScrollView {
-    let scroll = FileScrollView()
+  final class ListView: NSView {
+    let scroll: NSScrollView = FileScrollView()
+    let sort = NSPopUpButton(frame: .zero, pullsDown: false)
+
+    override func layout() {
+      super.layout()
+      let height = min(32, bounds.height)
+      sort.frame = NSRect(x: 6, y: bounds.height - height + 3, width: max(0, bounds.width - 12), height: 25)
+      scroll.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height - height)
+    }
+  }
+
+  func makeNSView(context: Context) -> ListView {
+    let container = ListView()
+    let scroll = container.scroll
+    let sort = container.sort
+    for mode in ListSort.allCases {
+      sort.addItem(withTitle: mode.label)
+      sort.lastItem?.tag = Int(mode.rawValue)
+    }
+    sort.setAccessibilityLabel(tr("Sort files by", "文件排序方式"))
+    sort.controlSize = .small
+    sort.target = context.coordinator
+    sort.action = #selector(Coordinator.sortChanged(_:))
+    container.addSubview(sort)
+    container.addSubview(scroll)
     scroll.hasVerticalScroller = true
     scroll.autohidesScrollers = true
     let table = FileTable(frame: scroll.contentView.bounds)
@@ -51,16 +75,20 @@ struct FileList: NSViewRepresentable {
     table.doubleAction = #selector(Coordinator.openFolder(_:))
     table.setAccessibilityLabel(tr("File List", "文件列表"))
     scroll.documentView = table
-    return scroll
+    return container
   }
 
-  func updateNSView(_ scroll: NSScrollView, context: Context) {
-    guard let table = scroll.documentView as? NSTableView else { return }
+  func updateNSView(_ container: ListView, context: Context) {
+    guard let table = container.scroll.documentView as? NSTableView else { return }
+    if container.sort.selectedTag() != Int(store.listSort.rawValue) {
+      container.sort.selectItem(withTag: Int(store.listSort.rawValue))
+    }
     context.coordinator.update(table)
   }
 
-  static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
-    guard let table = scroll.documentView as? NSTableView else { return }
+  static func dismantleNSView(_ container: ListView, coordinator: Coordinator) {
+    container.sort.target = nil
+    guard let table = container.scroll.documentView as? NSTableView else { return }
     table.delegate = nil
     table.dataSource = nil
     table.target = nil
@@ -71,6 +99,10 @@ struct FileList: NSViewRepresentable {
     let store: Store
     private var rows = [ListEntry]()
     private var logical = false
+    private var sort: ListSort = .sizeDescending
+    private var search: UInt32 = 0
+    private var searching = false
+    private var showDate: Bool { sort.key(logical: logical) == 3 }
     private var more = false
     private var updating = false
     private var wheelMayAppend = false
@@ -89,15 +121,24 @@ struct FileList: NSViewRepresentable {
     }
 
     private var current: Bool {
-      store.listVisible && view == store.view && generation == store.generation
+      store.showFileList && view == store.view && generation == store.generation
+        && search == store.searchID && searching == store.isSearching
+    }
+
+    @objc func sortChanged(_ sender: NSPopUpButton) {
+      guard current, let tag = UInt32(exactly: sender.selectedTag()),
+        let mode = ListSort(rawValue: tag) else { return }
+      store.setListSort(mode)
     }
 
     func update(_ table: NSTableView) {
       updating = true
       defer { updating = false }
       let hasMore = store.listHasMore && !store.isScanning
-      let moved = view != store.view || generation != store.generation
-      if moved || logical != store.logical || !store.listVisible { wheelMayAppend = false }
+      let moved = (!store.isSearching && view != store.view) || generation != store.generation
+        || search != store.searchID || searching != store.isSearching || sort != store.listSort
+      if moved || logical != store.logical || !store.showFileList { wheelMayAppend = false }
+      if store.isSearching { view = store.view }
       let changed = moved || logical != store.logical || more != hasMore || rows != store.entries
       if changed {
         let oldCount = rows.count
@@ -107,6 +148,11 @@ struct FileList: NSViewRepresentable {
         moreButton = nil
         rows = store.entries
         logical = store.logical
+        sort = store.listSort
+        search = store.searchID
+        searching = store.isSearching
+        let height: CGFloat = searching || showDate ? 42 : 24
+        if table.rowHeight != height { table.rowHeight = height }
         more = hasMore
         view = store.view
         generation = store.generation
@@ -165,8 +211,8 @@ struct FileList: NSViewRepresentable {
 
     @objc func openFolder(_ table: NSTableView) {
       let row = table.clickedRow
-      guard current, rows.indices.contains(row), rows[row].dir else { return }
-      store.navigate(rows[row].id)
+      guard current, rows.indices.contains(row), rows[row].dir || searching else { return }
+      store.openListItem(rows[row].id)
     }
 
     // A touch gesture may end before its momentum starts. Keep its allowance
@@ -200,7 +246,7 @@ struct FileList: NSViewRepresentable {
     private func appendPage() {
       wheelMayAppend = false
       guard current, more, !updating, !store.listLoading, !store.isScanning,
-        logical == store.logical, rows == store.entries else { return }
+        logical == store.logical, sort == store.listSort, rows == store.entries else { return }
       store.loadList(reset: false)
     }
 
@@ -216,7 +262,7 @@ struct FileList: NSViewRepresentable {
       }
       let cell = tableView.makeView(withIdentifier: FileCell.reuseID, owner: nil) as? FileCell
         ?? FileCell()
-      cell.configure(rows[row], logical: logical)
+      cell.configure(rows[row], logical: logical, searching: searching, showDate: showDate)
       return cell
     }
   }
@@ -263,6 +309,8 @@ private final class FileCell: NSTableCellView {
   private let name = NSTextField(labelWithString: "")
   private let size = NSTextField(labelWithString: "")
 
+  private var detail: NSTextField?
+
   init() {
     super.init(frame: .zero)
     identifier = Self.reuseID
@@ -275,11 +323,32 @@ private final class FileCell: NSTableCellView {
 
   required init?(coder: NSCoder) { fatalError("FileCell is created programmatically") }
 
-  func configure(_ entry: ListEntry, logical: Bool) {
+  func configure(_ entry: ListEntry, logical: Bool, searching: Bool, showDate: Bool) {
     icon.image = entry.dir ? Self.folderImage : Self.fileImage
     name.stringValue = entry.name
     size.stringValue = Self.formatter.string(
       fromByteCount: Int64(clamping: logical ? entry.logical : entry.disk))
+    if searching || showDate {
+      if detail == nil {
+        let line = NSTextField(labelWithString: "")
+        line.lineBreakMode = .byTruncatingHead
+        line.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        line.textColor = .secondaryLabelColor
+        addSubview(line)
+        detail = line
+      }
+      let date = entry.modified.map {
+        Date(timeIntervalSince1970: Double($0) / 1000).formatted(date: .abbreviated, time: .shortened)
+      } ?? tr("Unknown date", "时间未知")
+      let path = searching ? entry.path : nil
+      let subtitle = [path, showDate ? date : nil].compactMap { $0 }.joined(separator: " · ")
+      detail?.stringValue = subtitle
+      detail?.isHidden = false
+      toolTip = subtitle
+    } else {
+      detail?.isHidden = true
+      toolTip = nil
+    }
     needsLayout = true
   }
 
@@ -287,7 +356,9 @@ private final class FileCell: NSTableCellView {
     super.layout()
     let width = size.intrinsicContentSize.width
     icon.frame = NSRect(x: 4, y: bounds.midY - 8, width: 16, height: 16)
-    size.frame = NSRect(x: bounds.width - width - 4, y: bounds.midY - 8, width: width, height: 16)
-    name.frame = NSRect(x: 25, y: bounds.midY - 9, width: max(0, size.frame.minX - 30), height: 18)
+    let middle = bounds.midY + (detail?.isHidden == false ? (isFlipped ? -9 : 9) : 0)
+    size.frame = NSRect(x: bounds.width - width - 4, y: middle - 8, width: width, height: 16)
+    name.frame = NSRect(x: 25, y: middle - 9, width: max(0, size.frame.minX - 30), height: 18)
+    detail?.frame = NSRect(x: 25, y: bounds.height - middle - 8, width: max(0, bounds.width - 29), height: 16)
   }
 }

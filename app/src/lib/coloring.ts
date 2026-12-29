@@ -19,6 +19,8 @@ export interface Coloring {
 
 export function makeColoring(by: ColorBy, theme: Theme, edges: readonly number[]): Coloring {
   if (by === 'type') return { by, key: r => r.cat, fill: theme.fill, ink: theme.ink, tint: theme.tint };
-  const e = [...edges];
-  return { by, key: r => ageBand(r.age, e), ...tones(theme.scheme, ageBases(e.length + 1)) };
+  // Age is a byte. Resolve the log scale once when the user changes
+  // bands, rather than for every tile in every filter and paint pass.
+  const bands = Int16Array.from({ length: 256 }, (_, age) => ageBand(age, edges));
+  return { by, key: r => bands[r.age] ?? -1, ...tones(theme.scheme, ageBases(edges.length + 1)) };
 }

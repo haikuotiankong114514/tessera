@@ -18,7 +18,7 @@ for ARCH in "${ARCHS[@]}"; do
   "$CARGO_BIN" build --release -p tessera-macos --target "$TARGET"
   xcrun swiftc -parse-as-library -swift-version 5 -O -target "$ARCH-apple-macos14.0" \
     -import-objc-header "$ROOT/macos/include/TesseraCore.h" "$ROOT"/macos/Sources/*.swift \
-    -L "$ROOT/target/$TARGET/release" -ltessera_macos -framework Cocoa -framework SwiftUI -framework WebKit \
+    -L "$ROOT/target/$TARGET/release" -ltessera_macos -framework Cocoa -framework SwiftUI -framework Quartz -framework WebKit \
     -framework CoreServices -framework Security -framework SystemConfiguration -liconv \
     -o "$BUILD/tessera-$ARCH"
 done

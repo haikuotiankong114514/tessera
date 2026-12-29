@@ -407,7 +407,7 @@ export class FluentPainter implements Painter {
       const b = box(it);
       ctx.globalAlpha = it.va * (r.flags & Flag.Cloud ? 0.8 : 1);
       const ink = leafInk(it);
-      this.label(ctx, name, fmtBytes(r.size), b, ink, ink);
+      this.label(ctx, name, r.size, b, ink, ink);
     }
 
     ctx.globalAlpha = 1;
@@ -423,14 +423,17 @@ export class FluentPainter implements Painter {
     return it.r.kind === Kind.Unscanned;
   }
 
-  overlay(ctx: CanvasRenderingContext2D, list: readonly Item[], marked: readonly Item[], S: PaintState) {
+  overlay(ctx: CanvasRenderingContext2D, list: readonly Item[], marked: readonly Item[], S: PaintState,
+          animated: readonly Item[] = list) {
     const t = S.theme.tok;
     const dark = S.theme.scheme === 'dark';
     const dpr = S.dpr;
     const box = (it: Item) => snapBox(it, dpr);
 
     /* ---------- the unscanned tile: its stripes move while the scan runs ---------- */
-    for (const it of list) {
+    // The engine already gathered these in paint order. Reuse the subset
+    // for each dirty clip, keeping the full list for the pointer light.
+    for (const it of animated) {
       if (it.r.kind === Kind.Unscanned && it.va > 0.004 && it.w >= 0.6 && it.h >= 0.6) this.special(ctx, it, box(it), S);
     }
 
@@ -670,7 +673,7 @@ export class FluentPainter implements Painter {
     }
   }
 
-  private label(ctx: CanvasRenderingContext2D, name: string, size: string, b: { x: number; y: number; w: number; h: number }, ink: string, ink2: string) {
+  private label(ctx: CanvasRenderingContext2D, name: string, bytes: number, b: Box, ink: string, ink2: string) {
     const px = 7;
     ctx.font = this.regularFont;
     const nm = textFit.fit(ctx, name, b.w - px * 2);
@@ -679,7 +682,7 @@ export class FluentPainter implements Painter {
     ctx.fillText(nm, b.x + px, b.y + 16);
     if (b.h >= 16 + LINE + 6) {
       ctx.font = this.semiboldFont;
-      const s = textFit.fit(ctx, size, b.w - px * 2);
+      const s = textFit.fit(ctx, fmtBytes(bytes), b.w - px * 2);
       if (s) {
         ctx.fillStyle = ink2;
         ctx.fillText(s, b.x + px, b.y + 16 + LINE);

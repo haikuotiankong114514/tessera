@@ -69,6 +69,9 @@ struct ListEntry: Decodable, Identifiable, Equatable {
   let disk: UInt64
   let logical: UInt64
   let dir: Bool
+  var path: String?
+  var parent: UInt32?
+  var modified: Int64?
 }
 
 struct ListPage: Decodable {
@@ -76,6 +79,16 @@ struct ListPage: Decodable {
   let hasMore: Bool
   let total: Int
   let rev: UInt32
+  var search: UInt32?
+  var error: String?
+}
+
+private struct SearchReply: Decodable {
+  let id: UInt32?
+  let rev: UInt32?
+  let bytes: UInt64?
+  let error: String?
+  let word: String?
 }
 
 struct Nav: Decodable {
@@ -89,6 +102,16 @@ struct Nav: Decodable {
 struct CategoryTotal: Decodable, Identifiable {
   let id: Int
   let bytes: UInt64
+  var ageLabel: String {
+    switch id {
+    case 0: return tr("Under 7 days", "不足 7 天")
+    case 1: return tr("7–29 days", "7 至 29 天")
+    case 2: return tr("30–364 days", "30 至 364 天")
+    case 3: return tr("1–3 years", "1 到 3 年内")
+    case 4: return tr("3 years or more", "3 年及以上")
+    default: return tr("Unknown date", "时间未知")
+    }
+  }
   var label: String {
     let names = [
       ("Other", "其他"), ("Video", "视频"), ("Images", "图像"), ("Audio", "音频"), ("Archives", "压缩包"),
@@ -130,6 +153,7 @@ struct RenderStatus: Decodable {
   let gpu: Bool
   let frameMs: Double
   let fps: Int
+  var lastWindowFps: Double?
   let rects: Int
   let busy: Bool
 }
@@ -197,7 +221,7 @@ enum FinderAccess {
   }
 
   func run<Value: Sendable>(
-    on worker: DispatchQueue, read: @escaping @Sendable () -> Value,
+    on worker: DispatchQueue, after delay: Double = 0, read: @escaping @Sendable () -> Value,
     publish: @escaping @MainActor @Sendable (Value) -> Void
   ) {
     cancel()
@@ -212,7 +236,8 @@ enum FinderAccess {
       }
     }
     work = item
-    worker.async(execute: item)
+    if delay > 0 { worker.asyncAfter(deadline: .now() + delay, execute: item) }
+    else { worker.async(execute: item) }
   }
 }
 
@@ -235,9 +260,28 @@ enum FinderAccess {
   @Published var status = ScanStatus()
   @Published var generation: UInt32 = 0
   @Published var view: UInt32 = 0
-  @Published var logical = false
+  let browser: BrowserPreferences
+  @Published private(set) var logical = false {
+    didSet { browser.logical = logical }
+  }
+  @Published private(set) var colorByAge = false {
+    didSet { browser.colorByAge = colorByAge }
+  }
+  @Published private(set) var listSort: ListSort = .sizeDescending {
+    didSet { browser.listSort = listSort }
+  }
+  @Published private(set) var searchText = ""
+  @Published private(set) var searchID: UInt32 = 0
+  @Published private(set) var searchBytes: UInt64?
+  @Published private(set) var searchError: String?
+  @Published var focusSearch: UInt = 0
+  private let searchRead = LatestRead()
+  private var searchRevision: UInt32?
+  var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+  var showFileList: Bool { listVisible || isSearching }
   @Published var selection = Set<UInt32>() {
     didSet {
+      if selection != oldValue { selectionVersion &+= 1 }
       updateLoadedSelectionCount()
       updateMapSelectionCount()
     }
@@ -266,9 +310,15 @@ enum FinderAccess {
     try? decode(ListPage.self, ts_list_page(core.pointer, id, offset, limit, logical))
   }
   @Published var listVisible = false {
-    didSet { if listVisible != oldValue { listVisibilityChanged() } }
+    didSet {
+      guard listVisible != oldValue else { return }
+      browser.listVisible = listVisible
+      if !isSearching { listVisibilityChanged() }
+    }
   }
-  @Published var inspectorVisible = true
+  @Published var inspectorVisible = true {
+    didSet { browser.inspectorVisible = inspectorVisible }
+  }
   @Published var volumes = [Volume]()
   @Published var categories = [CategoryTotal]()
   @Published var categoryFilter: Int?
@@ -424,11 +474,19 @@ enum FinderAccess {
 
   init(
     requireAccessSetup: Bool = false, preferences: UserDefaults = .standard,
-    volumeReader: @escaping VolumeReader = { Store.readVolumes() }
+    volumeReader: @escaping VolumeReader = { Store.readVolumes() },
+    browserDefaults: UserDefaults? = nil
   ) {
     self.requireAccessSetup = requireAccessSetup
     self.preferences = preferences
     self.volumeReader = volumeReader
+    let settings = BrowserPreferences(browserDefaults)
+    browser = settings
+    _logical = Published(initialValue: settings.logical)
+    _colorByAge = Published(initialValue: settings.colorByAge)
+    _listSort = Published(initialValue: settings.listSort)
+    _listVisible = Published(initialValue: settings.listVisible)
+    _inspectorVisible = Published(initialValue: settings.inspectorVisible)
     super.init()
     if requireAccessSetup {
       restoreFolderAccess()
@@ -647,6 +705,8 @@ enum FinderAccess {
     }
     guard force || location != root else { return }
     let restored = force ? nil : takeCache(for: location)
+    cancelListRead()
+    resetSearch()
     if force && cachedScan?.root == location { discardCache() }
 
     timer?.invalidate()
@@ -741,7 +801,11 @@ enum FinderAccess {
           self.timer?.invalidate()
           self.timer = nil
           self.refreshNav()
-          self.loadList(reset: true, minimumRows: self.requestedRows)
+          if self.isSearching && self.searchRevision != result.rev {
+            self.runSearch(delayed: false)
+          } else {
+            self.loadList(reset: true, minimumRows: self.requestedRows)
+          }
           self.refreshSelection()
           self.scheduleDirty()
         }
@@ -762,6 +826,9 @@ enum FinderAccess {
   }
   func rescan() { if let root { start(root, force: true) } }
   func close() {
+    dismissQuickLook()
+    cancelListRead()
+    resetSearch()
     cancelPendingScan()
     generation &+= 1
     discardCache()
@@ -783,11 +850,123 @@ enum FinderAccess {
     NotificationCenter.default.post(name: .tesseraState, object: self)
   }
   func setLogical(_ value: Bool) {
-    if value != logical { resetMapLevels() }
+    guard value != logical else { return }
+    resetMapLevels()
     logical = value
+    if isSearching { runSearch(delayed: false) }
+    else { loadList(reset: true) }
     changed()
-    loadList(reset: true)
     refreshNav()
+  }
+  func setColorByAge(_ value: Bool) {
+    guard value != colorByAge else { return }
+    categoryFilter = nil
+    categories = []
+    colorByAge = value
+    changed()
+    refreshNav()
+  }
+  func setListSort(_ value: ListSort) {
+    guard value != listSort else { return }
+    listSort = value
+    loadList(reset: true)
+  }
+  func resetBrowserPreferences() {
+    browser.reset()
+    setListSort(browser.listSort)
+    setLogical(browser.logical)
+    setColorByAge(browser.colorByAge)
+    listVisible = browser.listVisible
+    inspectorVisible = browser.inspectorVisible
+  }
+
+  // This query always addresses the whole scan. Browsing within the map
+  // leaves the hits in place. Starting a different scan drops the query.
+  private func cancelSearch() {
+    let busy = searchRead.isBusy
+    searchRead.cancel()
+    if let core = handle, searchID != 0 || busy {
+      ts_search_clear(core.pointer)
+      // A cancelled work item may have started without entering Rust yet.
+      // Drain its state before the next search or layout on this queue.
+      if busy { worker.async { ts_search_clear(core.pointer) } }
+    }
+    searchID = 0
+    searchBytes = nil
+    searchError = nil
+    searchRevision = nil
+  }
+
+  private func resetSearch() {
+    cancelSearch()
+    searchText = ""
+  }
+
+  func setSearchText(_ text: String, immediately: Bool = false) {
+    guard searchText != text || immediately else { return }
+    if searchText == text, searchID != 0, !listLoadFailed { return }
+    let wasSearching = isSearching
+    searchText = text
+    guard wasSearching || isSearching else { return }
+    // A selection from a different query must not become a cleanup target.
+    clearSelection()
+    listWindow = 100
+    requestedRows = 0
+    runSearch(delayed: !immediately)
+  }
+
+  private func runSearch(delayed: Bool) {
+    cancelSearch()
+    cancelListRead()
+    listLoading = false
+    clearListRows()
+    changed()
+    guard isSearching else {
+      loadList(reset: true)
+      return
+    }
+    guard let core = handle, !isScanning else { return }
+    let query = searchText, logical = logical, gen = generation
+    searchRead.run(on: worker, after: delayed ? 0.18 : 0) {
+      Array(query.utf8).withUnsafeBufferPointer {
+        try? decode(SearchReply.self, ts_search(core.pointer, $0.baseAddress, $0.count, logical))
+      }
+    } publish: { [weak self] reply in
+      guard let self, self.generation == gen, self.searchText == query, self.logical == logical
+      else { return }
+      guard let reply, reply.error == nil, let id = reply.id, id != 0 else {
+        if reply?.error == "badSize" {
+          let word = String((reply?.word ?? "").prefix(40))
+          self.searchError = tr("Invalid size or age “\(word)”", "大小或时间条件无效 “\(word)”")
+        } else {
+          self.searchError = tr("Check the query and try again.", "请检查搜索条件后重试。")
+        }
+        return
+      }
+      self.searchID = id
+      self.searchBytes = reply.bytes
+      self.searchRevision = reply.rev
+      self.changed()
+      self.loadList(reset: true, minimumRows: self.requestedRows)
+    }
+  }
+
+  func openListItem(_ id: UInt32) {
+    guard let row = entries.first(where: { $0.id == id }) else { return }
+    guard isSearching else {
+      if row.dir { navigate(id) }
+      return
+    }
+    guard let destination = row.dir ? row.id : row.parent else { return }
+    // Keep the global list and highlight visible while locating a match.
+    if destination == view {
+      destinationRead.cancel()
+      pendingSteps = 0
+      if inMapLevel { leaveMapLayers(to: 0) }
+      select(row.dir ? [] : [id])
+    } else {
+      resolveNavigation([destination], steps: 0, search: searchID, selecting: row.dir ? nil : id)
+    }
   }
   // Commit history only after the destination is known to be a live folder.
   // Repeated Back/Forward commands count from the last committed view.
@@ -897,10 +1076,15 @@ enum FinderAccess {
     resolveNavigation(steps < 0 ? history : forward, steps: steps)
   }
 
-  private func resolveNavigation(_ route: [UInt32], steps: Int) {
+  private func resolveNavigation(
+    _ route: [UInt32], steps: Int, search: UInt32? = nil, selecting match: UInt32? = nil
+  ) {
     let count = max(1, abs(steps))
     guard let core = handle, count <= route.count else { return }
     pendingSteps = steps
+    // Date ranking can be in the middle of many metadata probes. Give a
+    // new folder priority over finishing the old folder's order.
+    if !isSearching && listRead.isBusy { ts_cancel_items(core.pointer) }
     let gen = generation, origin = view
     destinationRead.run(on: worker) {
       var target = origin
@@ -919,6 +1103,7 @@ enum FinderAccess {
       guard let self, self.generation == gen, self.view == origin else { return }
       let (target, visited, consumed) = result
       self.pendingSteps = 0
+      if let search, self.searchID != search { return }
       if steps < 0 {
         self.history.removeLast(consumed)
         self.forward.append(contentsOf: visited)
@@ -935,6 +1120,7 @@ enum FinderAccess {
       }
       self.switchView(to: target)
       self.refreshNav()
+      if let match { self.select([match]) }
     }
   }
 
@@ -945,13 +1131,20 @@ enum FinderAccess {
     if selected != nil { selected = nil }
   }
 
-  private func clearListContext() {
+  private func cancelListRead() {
+    guard listRead.isBusy else { return }
+    listRead.cancel()
+    if let core = handle { ts_cancel_items(core.pointer) }
+  }
+
+  private func clearListContext(keepingResults: Bool = false) {
     resetMapLevels()
     clearSelection()
     destinationRead.cancel()
     navigationRead.cancel()
     pendingSteps = 0
-    listRead.cancel()
+    guard !keepingResults else { return }
+    cancelListRead()
     listWindow = 100
     requestedRows = 0
     listRevision = nil
@@ -960,13 +1153,14 @@ enum FinderAccess {
   }
 
   private func switchView(to id: UInt32) {
-    clearListContext()
+    // A global result on a later page stays visible after opening its folder.
+    clearListContext(keepingResults: isSearching)
     crumbs = []
     up = nil
     categories = []
     view = id
     changed()
-    loadList(reset: true)
+    if !isSearching { loadList(reset: true) }
   }
 
   func select(_ ids: [UInt32]) {
@@ -1018,16 +1212,25 @@ enum FinderAccess {
     guard let core = handle else { return }
     let gen = generation
     let id = view
-    let logical = logical
+    let logical = logical, age = colorByAge
     navigationRead.run(on: worker) { () -> (Nav, UInt32, [CategoryTotal])? in
       let nav = try? decode(Nav.self, ts_nav(core.pointer, id, logical))
       guard let nav, let live = nav.crumbs.last?.id else { return nil }
-      let categories =
-        (try? decode([CategoryTotal].self, ts_categories(core.pointer, live, logical))) ?? []
+      let categories: [CategoryTotal]
+      if age {
+        let bands = (try? decode([UInt64].self, ts_age_bands(core.pointer, live, logical))) ?? []
+        // The core reserves slot zero for an unknown date. The renderer
+        // uses -1 for it. Keep empty ranges so the scale stays readable.
+        categories = bands.enumerated().compactMap { i, bytes in
+          i == 0 && bytes == 0 ? nil : CategoryTotal(id: i - 1, bytes: bytes)
+        }
+      } else {
+        categories = (try? decode([CategoryTotal].self, ts_categories(core.pointer, live, logical))) ?? []
+      }
       return (nav, live, categories)
     } publish: { [weak self] response in
       guard let self, self.generation == gen, self.view == id, self.logical == logical,
-        let (nav, live, categories) = response else { return }
+        self.colorByAge == age, let (nav, live, categories) = response else { return }
       if live != id {
         // A watcher update removed the current folder or one of its parents.
         self.history = []
@@ -1037,6 +1240,10 @@ enum FinderAccess {
       self.up = nav.up
       self.crumbs = nav.crumbs
       self.categories = categories
+      if let filter = self.categoryFilter, !categories.contains(where: { $0.id == filter }) {
+        self.categoryFilter = nil
+        self.changed()
+      }
     }
   }
 
@@ -1046,20 +1253,30 @@ enum FinderAccess {
   }
 
   var listProgress: String {
+    if let searchError { return searchError }
+    if isSearching && searchID == 0 {
+      return isScanning ? tr("Waiting for scan…", "正在等待扫描结束…") : tr("Searching…", "搜索中…")
+    }
     if listLoadFailed { return tr("Couldn’t load files", "文件列表加载失败") }
     guard let total = listTotal else {
       return listLoading ? tr("Loading…", "正在加载…") : ""
     }
     let count = entries.count
+    if isSearching && total == 0 { return tr("No matches", "无匹配项目") }
     if count < total {
       return tr("\(count.formatted()) of \(total.formatted()) loaded",
                 "已加载 \(count.formatted()) / \(total.formatted()) 项")
+    }
+    if let searchBytes {
+      return tr(total == 1 ? "1 match" : "\(total.formatted()) matches", "匹配 \(total.formatted()) 项")
+        + " · " + sizeText(searchBytes)
     }
     return tr(total == 1 ? "1 item" : "\(total.formatted()) items", "共 \(total.formatted()) 项")
   }
 
   func retryList() {
-    guard listLoadFailed && listVisible && !listLoading else { return }
+    guard listLoadFailed && showFileList && !listLoading else { return }
+    if isSearching { runSearch(delayed: false); return }
     loadList(reset: entries.isEmpty)
   }
 
@@ -1072,10 +1289,10 @@ enum FinderAccess {
 
   func loadList(reset: Bool, minimumRows: Int = 100) {
     if reset {
+      cancelListRead()
       listRevision = nil
       requestedRows = 0
-      if !listVisible || handle == nil {
-        listRead.cancel()
+      if !showFileList || handle == nil || (isSearching && searchID == 0) {
         listLoading = false
         clearListRows()
         return
@@ -1083,23 +1300,35 @@ enum FinderAccess {
     } else if listLoading || !listHasMore || isScanning {
       return
     }
-    guard listVisible, let core = handle else { return }
+    guard showFileList, let core = handle else { return }
     if listLoadFailed { listLoadFailed = false }
     listLoading = true
     let gen = generation
     let id = view
-    let logical = logical
+    let logical = logical, search = searchID, sort = listSort
     let offset = reset ? 0 : entries.count
     let limit = reset ? max(listWindow, minimumRows) : 100
     requestedRows = offset + limit
-    listRead.run(on: worker) { [readListPage] in
-      readListPage(core, id, UInt32(offset), UInt32(limit), logical)
+    listRead.run(on: worker) { [readListPage] () -> ListPage? in
+      if search == 0 && sort == .sizeDescending {
+        return readListPage(core, id, UInt32(offset), UInt32(limit), logical)
+      }
+      return try? decode(ListPage.self, ts_items_page(
+        core.pointer, id, search, UInt32(offset), UInt32(limit),
+        sort.key(logical: logical), sort.ascending))
     } publish: { [weak self] page in
       guard let self, self.generation == gen else { return }
       self.requestedRows = 0
       self.listLoading = false
-      guard self.listVisible, self.view == id, self.logical == logical else { return }
-      guard let page else {
+      guard self.showFileList, search != 0 || self.view == id, self.logical == logical,
+        self.listSort == sort, self.searchID == search else { return }
+      if page?.error == "cancelled" {
+        // Navigation may resolve to the origin. Requeue behind its lookup.
+        // A committed move invalidates this retry through clearListContext.
+        self.loadList(reset: true, minimumRows: offset + limit)
+        return
+      }
+      guard let page, page.error == nil, (page.search ?? 0) == search else {
         if reset { self.clearListRows() }
         self.listLoadFailed = true
         return
@@ -1407,7 +1636,7 @@ enum FinderAccess {
   private func updateMapSelectionCount() {
     mapSelectionHiddenCount = 0
     let ids = selection
-    guard !listVisible, inMapLevel, !ids.isEmpty else { return }
+    guard !showFileList, inMapLevel, !ids.isEmpty else { return }
     for id in mapHiddenIDs where ids.contains(id) {
       mapSelectionHiddenCount += 1
       if mapSelectionHiddenCount == ids.count { break }
@@ -1442,15 +1671,16 @@ enum FinderAccess {
   var selectionSnapshot: SelectionSnapshot {
     SelectionSnapshot(
       generation: generation, view: view, mapLevel: mapLevel, ids: selection,
-      outsideList: listVisible ? selection.count - loadedSelectionCount : nil,
+      outsideList: showFileList ? selection.count - loadedSelectionCount : nil,
       hiddenOnMap: mapSelectionHiddenCount)
   }
 
   func remove(permanent: Bool, alwaysConfirm: Bool = false) {
     guard canDelete else { return }
     let request = selectionSnapshot
+    let version = selectionVersion
     guard request.needsConfirmation(permanent: permanent, alwaysConfirm: alwaysConfirm) else {
-      performRemove(request, permanent: permanent)
+      performRemove(request, version: version, permanent: permanent)
       return
     }
     let warning = permanent
@@ -1463,73 +1693,137 @@ enum FinderAccess {
         : tr("Move selected items to Trash?", "将所选项目移入废纸篓？"),
       body: request.summary + "\n\n" + warning,
       button: permanent ? tr("Delete Permanently", "永久删除") : tr("Move to Trash", "移入废纸篓")
-    ) { [weak self] in self?.performRemove(request, permanent: permanent) }
+    ) { [weak self] in self?.performRemove(request, version: version, permanent: permanent) }
   }
-  private func performRemove(_ request: SelectionSnapshot, permanent: Bool) {
-    guard selectionSnapshot == request else {
+  private var selectionVersion: UInt64 = 0
+  var moveToTrash: @Sendable (URL) throws -> URL? = { url in
+    var result: NSURL?
+    try FileManager.default.trashItem(at: url, resultingItemURL: &result)
+    return result as URL?
+  }
+
+  private struct RemovalFailures {
+    var ids = Set<UInt32>()
+    var examples = [String]()
+
+    mutating func record(_ id: UInt32, name: String, reason: String) {
+      guard ids.insert(id).inserted, examples.count < 3 else { return }
+      func compact(_ text: String, limit: Int) -> String {
+        let line = text.prefix(limit + 1).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return String(line.prefix(limit)) + (text.count > limit ? "…" : "")
+      }
+      let label = compact(name, limit: 48)
+      examples.append((label.isEmpty ? "#\(id)" : label) + " — " + compact(reason, limit: 96))
+    }
+
+    func summary(reselected: Bool) -> String {
+      let count = ids.count
+      let title = reselected
+        ? tr("\(count) failed. Review the selected items before retrying.",
+             "\(count) 项失败。已选中失败项，请核对后重试。")
+        : tr("\(count) failed. Your new selection was kept.", "\(count) 项失败。已保留新的选择。")
+      let more = count - examples.count
+      let tail = more > 0 ? [tr("And \(more) more.", "另有 \(more) 项。")] : []
+      return ([title] + examples + tail).joined(separator: "\n")
+    }
+  }
+
+  // Sort the raw directory prefix including '/'. Otherwise a sibling like
+  // "a.txt" sorts between "a" and "a/b". All descendants are now adjacent
+  // and one pass suffices, even when display names have lost byte distinctions.
+  private nonisolated static func removalRoots(_ entries: [Entry], failures: inout RemovalFailures)
+    -> [Entry]
+  {
+    let ordered = entries.map { entry in
+      let path = entry.pathBytes
+      return (entry, entry.dir && path.last != 47 ? path + [47] : path)
+    }.sorted { $0.1.lexicographicallyPrecedes($1.1) }
+    var folder: (Entry, [UInt8])?
+    var roots = [Entry]()
+    for (entry, path) in ordered {
+      if let (parent, prefix) = folder, path.starts(with: prefix) {
+        // A rejected selected descendant must not be removed indirectly.
+        if failures.ids.contains(entry.id) {
+          failures.record(parent.id, name: parent.name, reason: tr(
+            "A selected item inside this folder failed validation.", "文件夹中的选中项未通过验证。"))
+        }
+        continue
+      }
+      folder = entry.dir ? (entry, path) : nil
+      roots.append(entry)
+    }
+    return roots.filter { !failures.ids.contains($0.id) }
+  }
+
+  private func performRemove(_ request: SelectionSnapshot, version: UInt64, permanent: Bool) {
+    guard selectionVersion == version, selectionSnapshot == request else {
       notice = tr("Selection changed. Review it and try again.", "选择范围已变化，请核对后重试。")
       return
     }
     guard canDelete, let core = handle else { return }
     operation = true
     changed()
-    let ids = Array(request.ids)
-    let gen = request.generation
+    let trash = moveToTrash
     worker.async { [weak self] in
-      var failures = [String]()
-      var targets = [Entry]()
+      var failures = RemovalFailures()
+      var entries = [Entry]()
       var undo = [(original: URL, trash: URL, identity: FileIdentity)]()
-      for id in ids {
+      let decoder = JSONDecoder()
+      for id in request.ids {
         let data = unpack(ts_validate(core.pointer, id))
-        if let entry = try? JSONDecoder().decode(Entry.self, from: data) {
-          targets.append(entry)
+        if let entry = try? decoder.decode(Entry.self, from: data), entry.id == id,
+          entry.identity != nil, entry.lockReason == nil
+        {
+          entries.append(entry)
         } else {
           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-          failures.append(reasonText(object?["error"] as? String ?? "staleTarget"))
+          // The scanned path is only for reporting and blocking unsafe
+          // ancestors. Failed IDs are never eligible for removal.
+          let scanned = try? decode(Entry.self, ts_details(core.pointer, id))
+          failures.record(id, name: scanned?.name ?? "",
+                          reason: reasonText(object?["error"] as? String ?? "staleTarget"))
+          if let scanned, scanned.id == id { entries.append(scanned) }
         }
       }
-      targets = targets.filter { candidate in
-        !targets.contains { other in
-          other.id != candidate.id
-            && candidate.url.pathComponents.starts(with: other.url.pathComponents)
-        }
-      }
+      let targets = Store.removalRoots(entries, failures: &failures)
+      var parents = Set<URL>()
       for entry in targets {
+        parents.insert(entry.url.deletingLastPathComponent())
         do {
           let data = unpack(ts_validate(core.pointer, entry.id))
-          guard let checked = try? JSONDecoder().decode(Entry.self, from: data),
-            checked.identity == entry.identity
+          guard let checked = try? decoder.decode(Entry.self, from: data),
+            let identity = entry.identity, checked.identity == identity, checked.id == entry.id,
+            checked.pathBytes == entry.pathBytes, checked.dir == entry.dir, checked.lockReason == nil
           else {
+            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             throw NSError(
               domain: "Tessera", code: 1,
-              userInfo: [NSLocalizedDescriptionKey: reasonText("staleTarget")])
+              userInfo: [NSLocalizedDescriptionKey: reasonText(object?["error"] as? String ?? "staleTarget")])
           }
           if permanent {
             try SecureRemoval.remove(entry)
-          } else {
-            var result: NSURL?
-            try FileManager.default.trashItem(at: entry.url, resultingItemURL: &result)
-            if let result, let identity = entry.identity {
-              undo.append((entry.url, result as URL, identity))
-            }
+          } else if let result = try trash(entry.url) {
+            undo.append((entry.url, result, identity))
           }
-        } catch { failures.append(entry.name + ": " + error.localizedDescription) }
+        } catch { failures.record(entry.id, name: entry.name, reason: error.localizedDescription) }
       }
-      DispatchQueue.main.async {
-        guard let self, self.generation == gen else { return }
+      DispatchQueue.main.async { [weak self, failures, undo, parents] in
+        guard let self, self.generation == request.generation else { return }
+        let unchanged = self.view == request.view && self.mapLevel == request.mapLevel
+          && self.selectionVersion == version && self.selection == request.ids
         self.operation = false
-        if self.view == request.view && self.mapLevel == request.mapLevel && self.selection == request.ids {
-          self.selection = []
-          self.selected = nil
+        if unchanged {
+          if failures.ids.isEmpty { self.clearSelection() }
+          else { self.select(Array(failures.ids)) }
         }
         if !undo.isEmpty { self.undoBatches.append(undo) }
         self.notice =
-          failures.isEmpty
+          failures.ids.isEmpty
           ? (permanent
             ? tr("Deleted selected items.", "已删除所选项目。")
             : tr("Moved to Trash. Undo is available for this scan session.", "已移入废纸篓，可在当前扫描会话中撤销。"))
-          : failures.joined(separator: "\n")
-        for entry in targets { self.dirty.insert(entry.url.deletingLastPathComponent()) }
+          : failures.summary(reselected: unchanged)
+        self.dirty.formUnion(parents)
         self.flushDirty()
         self.changed()
       }

@@ -168,7 +168,8 @@ export interface Painter {
    * `marked` (the hovered and selected items, in paint order), the pointer light, and tiles
    * that animate by themselves
    */
-  overlay(ctx: CanvasRenderingContext2D, list: readonly Item[], marked: readonly Item[], S: PaintState): void;
+  overlay(ctx: CanvasRenderingContext2D, list: readonly Item[], marked: readonly Item[],
+          S: PaintState, animated?: readonly Item[]): void;
   /** tiles that overlay() paints instead of scene(); while scanning they animate */
   inOverlay(it: Item): boolean;
   /** radius of the pointer light in CSS px, 0 for none */
@@ -233,6 +234,8 @@ export class TreemapEngine {
   onStats: ((s: EngineStats) => void) | null = null;
   /** Optional observation of actual engine draws. Never schedules a frame. */
   onFrame: ((now: number, continues: boolean) => void) | null = null;
+  /** Latest CPU draw time, without the smoothing used by the status bar. */
+  lastDrawMs = 0;
   private ctx: CanvasRenderingContext2D;
   /** folders, header bands and tiles, on a WebGL canvas under the 2D one; null draws them in 2D */
   private gpu: BoxBatch | null = null;
@@ -527,6 +530,7 @@ export class TreemapEngine {
     this.remember();
 
     const cost = performance.now() - t0;
+    this.lastDrawMs = cost;
     this.stats.frameMs = this.stats.frameMs ? this.stats.frameMs * 0.9 + cost * 0.1 : cost;
     this.frames.push(now);
     while (this.frames.length && this.frames[0] < now - 1000) this.frames.shift();
@@ -572,7 +576,7 @@ export class TreemapEngine {
     }
     // the GPU canvas holds the boxes until the scene changes again; hover frames leave it alone
     gpu?.draw();
-    this.painter.overlay(ctx, this.drawList, this.marked, S);
+    this.painter.overlay(ctx, this.drawList, this.marked, S, this.ovTiles);
     ctx.globalAlpha = 1;
   }
 
@@ -604,7 +608,7 @@ export class TreemapEngine {
       ctx.clearRect(r.x, r.y, r.w, r.h);
       ctx.drawImage(this.layer!, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
       ctx.setTransform(d, 0, 0, d, 0, 0);
-      this.painter.overlay(ctx, this.drawList, this.marked, S);
+      this.painter.overlay(ctx, this.drawList, this.marked, S, this.ovTiles);
       ctx.restore();
     }
   }

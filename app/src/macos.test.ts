@@ -5,13 +5,14 @@ import { encodeLayout, groupId, Kind, NONE, Note, type Rect } from './lib/backen
 // hit testing, selection and layout scheduling. No WebKit or GPU timing here.
 const initial = {
   generation: 1, view: 0, rev: 1, logical: false, ready: true, active: true,
-  level: undefined as number | undefined, inLevel: false,
+  level: undefined as number | undefined, inLevel: false, colorByAge: false, searchID: 0,
   scanning: false, showStats: false, traceLayouts: false, reduced: true, selection: [] as number[],
   scheme: 'light', accent: '#0066ff', lang: 'en', filter: undefined as number | undefined,
 };
 type Bridge = {
   update(state: typeof initial): void;
   measure(): { requests: number; layoutBytes: number; layoutTrace: { outcome: string }[];
+    pacing?: { intervals: number; over25ms: number; maxIntervalMs: number };
     frameTrace: { phase: string; intervalMs?: number; waitMs?: number }[];
     errors: string[]; stats: { rects: number } };
   dispose(): void;
@@ -22,8 +23,8 @@ function tile(id: number, x: number, name = 'item'): Rect {
     count: 0, size: 123, cat: 0, depth: 1, flags: 0, header: 0, hit: 0, age: 0 };
 }
 const folder = { ...tile(3, 200, 'folder'), kind: Kind.DirLeaf, target: 31 };
-const layout = (rects: Rect[], view = 0) =>
-  encodeLayout({ rects, view, rev: 1, bytesPerPx: 1, search: 0 });
+const layout = (rects: Rect[], view = 0, search = 0) =>
+  encodeLayout({ rects, view, rev: 1, bytesPerPx: 1, search });
 
 async function mount() {
   vi.resetModules();
@@ -432,6 +433,7 @@ describe('macOS engine frame diagnostics', () => {
       { phase: 'filter', waitMs: 10, intervalMs: 10 },
       { phase: 'resize', waitMs: 18, intervalMs: 18 },
     ]);
+    expect(api.measure().pacing).toMatchObject({ intervals: 5, over25ms: 1, maxIntervalMs: 44 });
     await reply(1, layout([]));
   });
 
@@ -451,6 +453,7 @@ describe('macOS engine frame diagnostics', () => {
     input('pointerdown', 10);
     await tick(8);
     expect(api.measure().frameTrace).toEqual([...before, { phase: 'selection', waitMs: 8 }]);
+    expect(api.measure().pacing?.intervals).toBe(0);
     if (reason === 'native') await reply(1, null, 204);
   });
 
@@ -469,6 +472,7 @@ describe('macOS engine frame diagnostics', () => {
     expect(frames.size).toBe(0);
     input('pointerdown', 10);
     update({ traceLayouts: false });
+    expect(api.measure().pacing).toBeUndefined();
     update({ traceLayouts: true });
     draw(604);
     expect(api.measure().frameTrace).toEqual([]);
@@ -865,5 +869,99 @@ describe('macOS smaller-item levels', () => {
     await vi.advanceTimersByTimeAsync(60);
     await reply(3, '文件');
     expect(tip.textContent).toBe('文件 · 未按比例');
+  });
+});
+
+// Observe the actual scene passed to the shared painter, including the engine's
+// per-item dimming. The tests do not depend on a rasterizer or WebKit timing.
+async function watchScene() {
+  const { FluentPainter } = await import('./lib/treemap/paint');
+  const scene = vi.spyOn(FluentPainter.prototype, 'scene');
+  return (time: number) => {
+    web.draw(time);
+    const [, items, { coloring }] = scene.mock.calls.at(-1)!;
+    return { by: coloring.by, keys: items.map(it => coloring.key(it.r)), dim: items.map(it => it.dm) };
+  };
+}
+
+describe('macOS search and age coloring', () => {
+  it('changes color and filter keys without a layout, including unknown ages and theme changes', async () => {
+    const { update, reply, calls } = web;
+    const draw = await watchScene();
+    const { ageByte } = await import('./lib/age');
+    const items = [0, 3, 18, 120, 810, 2000].map((days, i) => ({
+      ...tile(i + 1, i * 100), cat: 2, age: days ? ageByte(days) : 0,
+    }));
+    update({ filter: 2 });
+    await reply(0, layout(items));
+    expect(draw(16)).toMatchObject({ by: 'type', dim: [0, 0, 0, 0, 0, 0] });
+    update({ colorByAge: true });
+    expect(draw(32)).toEqual({ by: 'age', keys: [-1, 0, 1, 2, 3, 4], dim: [1, 1, 1, 0, 1, 1] });
+    update({ filter: -1, scheme: 'dark' });
+    expect(draw(48)).toMatchObject({ by: 'age', dim: [0, 1, 1, 1, 1, 1] });
+    update({ colorByAge: false, filter: undefined });
+    expect(draw(64)).toMatchObject({ by: 'type', dim: [0, 0, 0, 0, 0, 0] });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('combines full, partial and missing hits with the active age filter and clears hits immediately', async () => {
+    const { update, reply, query, calls, input, posts } = web;
+    const draw = await watchScene();
+    const items = [{ ...tile(1, 0), hit: 255, age: 1 }, { ...tile(2, 100), hit: 0, age: 1 },
+      { ...folder, hit: 64, age: 255 }];
+    update({ searchID: 4294967295, colorByAge: true });
+    expect(query(0)).toMatchObject({ search: '4294967295', force: 'true' });
+    await reply(0, layout(items, 0, 4294967295));
+    const { dim } = draw(16);
+    expect(dim.slice(0, 2)).toEqual([0, 1]);
+    expect(dim[2]).toBeCloseTo(0.2 + 0.6 * (1 - Math.sqrt(64 / 255)));
+    update({ filter: 0 });
+    expect(draw(32).dim).toEqual([0, 1, 1]);
+    expect(calls).toHaveLength(1);
+    input('pointerdown', 50);
+    update({ searchID: 0, selection: [1] });
+    expect(query(1)).toMatchObject({ search: '0', force: 'true' });
+    expect(draw(48).dim).toEqual([0, 0, 1]);
+    input('pointerdown', 250, { shiftKey: true });
+    expect(posts.at(-1)).toMatchObject({ action: 'select', ids: [1, 2, 3] });
+    await reply(1, layout(items));
+    expect(draw(64).dim).toEqual([0, 0, 1]);
+  });
+
+  it('coalesces a clear and subsequent search without applying a late response', async () => {
+    const { update, reply, calls, query, api } = web;
+    const draw = await watchScene();
+    update({ searchID: 1, traceLayouts: true });
+    update({ searchID: 0 });
+    update({ searchID: 2 });
+    await reply(0, layout([tile(1, 0)], 0, 1));
+    expect(api.measure().stats.rects).toBe(0);
+    expect(calls).toHaveLength(2);
+    expect(query(1)).toMatchObject({ search: '2', force: 'true' });
+    await reply(1, layout([tile(2, 100)], 0, 2));
+    expect(draw(16).dim).toEqual([1]);
+    update({ rev: 2 });
+    expect(query(2).force).toBe('false');
+    await reply(2, null, 204);
+    expect(api.measure().layoutTrace.map(x => x.outcome)).toEqual(['stale', 'applied', 'unchanged']);
+    expect(api.measure().errors).toEqual([]);
+  });
+
+  it.each([200, 204, 412])('rejects mismatched or missing hits and forces one retry (%s)', async status => {
+    const { update, reply, calls, query, api, posts } = web;
+    update({ searchID: 42, traceLayouts: true, inLevel: true, level: 3 });
+    await reply(0, status === 200 ? layout([], 0, 41) : null, status);
+    expect(posts).toHaveLength(1); // A stale empty response cannot pop a level.
+    expect(api.measure().layoutTrace[0].outcome).toBe('stale');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(query(1)).toMatchObject({ search: '42', force: 'true' });
+    await reply(1, layout([], 0, 41));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toHaveLength(2);
+    expect(api.measure().errors).toEqual([]);
+    update({ searchID: 43 });
+    await reply(2, layout([folder], 0, 43));
+    expect(api.measure().requests).toBe(1);
+    expect(posts.at(-1)).toMatchObject({ action: 'level-info', count: 1 });
   });
 });

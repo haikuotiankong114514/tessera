@@ -27,6 +27,7 @@ extension NativeTests {
       { $0.selection = [4, 5] }, { $0.reduced.toggle() }, { $0.lang = "zh-CN" },
       { $0.active.toggle() }, { $0.showStats.toggle() }, { $0.filter = 0 },
       { $0.level = 1 }, { $0.inLevel = true },
+      { $0.colorByAge = true }, { $0.searchID = UInt32.max },
     ]
     for mutate in mutations {
       var changed = state
@@ -36,8 +37,25 @@ extension NativeTests {
       assert(restored == bytes)
       assert(changed != state && updated != bytes)
     }
+    var search = state
+    search.colorByAge = true
+    search.searchID = UInt32.max
+    search.filter = -1  // unknown age
+    let props = updates.message(for: search)!
+    assert(props["colorByAge"] as? Bool == true && props["filter"] as? Int == -1)
+    assert(props["searchID"] as? UInt32 == UInt32.max)
+    assert(updates.message(for: search) == nil)
+    search.searchID = 0
+    let cleared = updates.message(for: search)!
+    assert(cleared["searchID"] == nil && cleared["colorByAge"] as? Bool == true)
+    assert(cleared["selection"] as? [UInt32] == [2, 13])
     var body = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
     assert(MapState.matches(body, generation: 7, view: 19, logical: false))
+    assert(!MapState.matches(body, generation: 7, view: 19, logical: false, searchID: 3))
+    body["searchID"] = UInt32(3)
+    assert(MapState.matches(body, generation: 7, view: 19, logical: false, searchID: 3))
+    assert(!MapState.matches(body, generation: 7, view: 19, logical: false))
+    body.removeValue(forKey: "searchID")
     assert(!MapState.matches(body, generation: 8, view: 19, logical: false))
     assert(!MapState.matches(body, generation: 7, view: 20, logical: false))
     assert(!MapState.matches(body, generation: 7, view: 19, logical: true))

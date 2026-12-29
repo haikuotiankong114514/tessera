@@ -39,9 +39,14 @@ describe('scan scheduling', () => {
       const observed = vi.fn();
       e.onFrame = observed;
       e.painter.inOverlay = it => it.r.kind === Kind.Unscanned;
+      const overlays: number[][] = [];
+      e.painter.overlay = (_, _list, _marked, _state, animated) => {
+        overlays.push(animated!.map(it => it.id));
+      };
       e.apply(layout([{ ...rect(1, 0, 0, 50, 50), kind }]), 'instant');
       callbacks.shift()!(16);
       expect(observed).toHaveBeenCalledWith(16, kind === Kind.Unscanned);
+      expect(overlays[0]).toEqual(kind === Kind.Unscanned ? [1] : []);
       expect(callbacks).toHaveLength(kind === Kind.Unscanned ? 1 : 0);
       e.apply(layout([]), 'instant');
       expect(callbacks).toHaveLength(1);
