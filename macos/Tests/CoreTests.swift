@@ -17,11 +17,15 @@ import Foundation
       "tessera-native-tests-" + UUID().uuidString, isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
+    NSApplication.shared.setActivationPolicy(.prohibited)
     try testSlowVolumeRefresh()
     try testListPaging(in: root)
     try testLiveList(in: root)
+    try testFileList(in: root)
     if CommandLine.arguments.contains("--list-only") {
-      print("Passed slow volumes, list paging, live ordering and directory removal")
+      print(
+        "Passed slow volumes, list paging, live ordering, directory removal and AppKit list interactions"
+      )
       return
     }
     try testAccessSetup(in: root)
@@ -95,7 +99,7 @@ import Foundation
     try wait { store.selected != nil }
     store.remove(permanent: false)
     try wait { !store.operation }
-    assert(!fm.fileExists(atPath: own.url.path))
+    assert(!fm.fileExists(atPath: own.url.path), store.notice ?? "Trash move failed")
     assert(store.canUndo)
     store.undo()
     try wait { !store.operation }

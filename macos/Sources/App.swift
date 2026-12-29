@@ -197,28 +197,7 @@ struct Content: View {
           Divider()
           HSplitView {
             if store.listVisible {
-              VStack(spacing: 0) {
-                List(selection: Binding(get: { store.selection }, set: { store.select(Array($0)) }))
-                {
-                  ForEach(store.entries) { entry in
-                    HStack {
-                      Image(systemName: entry.dir ? "folder" : "doc").foregroundStyle(
-                        entry.dir ? Color.accentColor : Color.secondary)
-                      Text(entry.name).lineLimit(1)
-                      Spacer()
-                      Text(sizeText(store.logical ? entry.logical : entry.disk)).font(
-                        .caption.monospacedDigit()
-                      ).foregroundStyle(.secondary)
-                    }.tag(entry.id).onTapGesture(count: 2) {
-                      if entry.dir { store.navigate(entry.id) }
-                    }
-                  }
-                  if store.listHasMore && !store.isScanning {
-                    Button(tr("Load More", "加载更多")) { store.loadList(reset: false) }
-                      .buttonStyle(.borderless).padding(6).disabled(store.listLoading)
-                  }
-                }
-              }.frame(minWidth: 210, idealWidth: 260, maxWidth: 380)
+              FileList(store: store).frame(minWidth: 210, idealWidth: 260, maxWidth: 380)
             }
             Treemap(store: store).frame(minWidth: 280).accessibilityLabel(
               tr(
@@ -322,7 +301,6 @@ struct Content: View {
         }.help(tr("Toggle Inspector", "切换检查器"))
       }
     }
-    .onChange(of: store.listVisible) { _, _ in store.loadList(reset: true) }
     .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
       guard let provider = providers.first else { return false }
       _ = provider.loadObject(ofClass: URL.self) { url, _ in

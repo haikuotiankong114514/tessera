@@ -1,0 +1,201 @@
+import AppKit
+import SwiftUI
+
+extension NativeTests {
+  @MainActor static func testFileList(in root: URL) throws {
+    let fm = FileManager.default
+    let folder = root.appendingPathComponent("table", isDirectory: true)
+    let sub = folder.appendingPathComponent("inside", isDirectory: true)
+    try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: folder) }
+    try Data(repeating: 42, count: 80_000).write(to: sub.appendingPathComponent("only"))
+    for index in 1...214 {
+      try Data(repeating: 1, count: index).write(to: folder.appendingPathComponent("item-\(index)"))
+    }
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    store.setLogical(true)
+    store.start(folder)
+    try wait { store.status.done }
+    store.monitor?.stop()
+    store.listVisible = true
+    try wait { !store.listLoading && store.entries.count == 100 }
+    let core = store.handle!
+    var ids = [UInt32.max, store.entries[0].id, 0]
+    let kept = ids.withUnsafeMutableBufferPointer {
+      ts_live_ids(core.pointer, $0.baseAddress, $0.count)
+    }
+    assert(kept == 2 && Array(ids.prefix(kept)) == [store.entries[0].id, 0])
+    assert(ts_live_ids(core.pointer, nil, 0) == 0)
+    let host = NSHostingView(rootView: FileList(store: store))
+    host.frame = NSRect(x: 0, y: 0, width: 260, height: 400)
+    let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = host
+    defer { window.contentView = nil }
+    host.layoutSubtreeIfNeeded()
+    func findTable(_ view: NSView) -> NSTableView? {
+      if let table = view as? NSTableView { return table }
+      for child in view.subviews {
+        if let table = findTable(child) { return table }
+      }
+      return nil
+    }
+    let table = findTable(host)!
+    let coordinator = table.delegate as! FileList.Coordinator
+    func layout() {
+      host.needsLayout = true
+      host.layoutSubtreeIfNeeded()
+      table.layoutSubtreeIfNeeded()
+    }
+    func cell(_ row: Int) -> NSTableCellView {
+      table.scrollRowToVisible(row)
+      layout()
+      let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as! NSTableCellView
+      let item = store.entries[row]
+      assert(cell.textField?.stringValue == item.name && cell.imageView?.image != nil)
+      let size = sizeText(store.logical ? item.logical : item.disk)
+      assert(cell.subviews.compactMap { ($0 as? NSTextField)?.stringValue }.contains(size))
+      return cell
+    }
+    func footer() -> NSButton {
+      let row = store.entries.count
+      table.scrollRowToVisible(row)
+      layout()
+      return table.view(atColumn: 0, row: row, makeIfNecessary: true) as! NSButton
+    }
+    func refresh() throws {
+      let revision = store.status.rev
+      store.dirty.insert(store.root!)
+      store.flushDirty()
+      try wait { store.status.rev != revision && !store.listLoading }
+      layout()
+    }
+
+    layout()
+    assert(table.numberOfRows == 101 && table.allowsMultipleSelection)
+    assert(!coordinator.tableView(table, shouldSelectRow: 100))
+    assert(store.entries[0].dir)
+    let directory = store.entries[0].id
+    let first = store.entries[1], last = store.entries[99]
+    table.selectAll(nil)
+    assert(table.selectedRowIndexes == IndexSet(integersIn: 0..<100))
+    assert(store.selection == Set(store.entries.map(\.id)))
+    table.selectRowIndexes([1, 99], byExtendingSelection: false)
+    assert(store.selection == [first.id, last.id])
+    table.selectRowIndexes([100], byExtendingSelection: false)
+    assert(store.selection == [first.id, last.id] && table.selectedRowIndexes == [1, 99])
+    _ = cell(1)
+    _ = cell(99)
+    _ = cell(1)
+
+    // The last selected ID moves outside page one without being deleted.
+    try Data(repeating: 9, count: 5000).write(to: folder.appendingPathComponent("larger"))
+    try refresh()
+    assert(store.entries[2].id == first.id && table.selectedRowIndexes == [2])
+    assert(store.selection == [first.id, last.id])
+    let button = footer()
+    assert(button.isEnabled)
+    // A status refresh in flight must not eat the user's Load More action.
+    store.poll(core, generation: store.generation)
+    assert(button.sendAction(button.action, to: button.target))
+    layout()
+    assert(store.listLoading && !button.isEnabled)
+    try wait { !store.listLoading && !store.pollBusy }
+    layout()
+    assert(table.numberOfRows == 201 && table.selectedRowIndexes == [2, 100])
+    _ = cell(100)  // the former button now represents an ordinary file
+    let before = store.entries
+    store.setLogical(false)
+    try wait { !store.listLoading }
+    layout()
+    let sizes = store.entries.map(\.disk)
+    assert(sizes.count == 200 && sizes == sizes.sorted(by: >))
+    let visibleSelection = Set(table.selectedRowIndexes.map { store.entries[$0].id })
+    assert(visibleSelection == store.selection.intersection(store.entries.map(\.id)))
+    _ = cell(1)
+    store.setLogical(true)
+    try wait { !store.listLoading }
+    layout()
+    assert(store.entries == before && table.selectedRowIndexes == [2, 100])
+    _ = cell(1)
+
+    // The old append is ahead of the reopen on the serial queue. It may
+    // finish, but must never publish its rows, even for a single update.
+    var published = [Int]()
+    let observation = store.$entries.dropFirst().sink { published.append($0.count) }
+    let oldButton = footer()
+    assert(oldButton.sendAction(oldButton.action, to: oldButton.target))
+    store.listVisible = false
+    assert(store.entries.isEmpty && !store.listLoading && !store.listHasMore)
+    table.deselectAll(nil)
+    assert(store.selection == [first.id, last.id])
+    layout()
+    store.listVisible = true
+    try wait { !store.listLoading }
+    layout()
+    observation.cancel()
+    assert(published == [0, 200] && table.numberOfRows == 201)
+    assert(oldButton.target == nil && table.selectedRowIndexes == [2, 100])
+    let more = footer()
+    assert(more.sendAction(more.action, to: more.target))
+    try wait { !store.listLoading }
+    layout()
+    assert(table.numberOfRows == 216 && !store.listHasMore)
+    _ = cell(200)
+    _ = cell(215)
+
+    try fm.removeItem(at: folder.appendingPathComponent(first.name))
+    try refresh()
+    try wait { store.selection == [last.id] && store.selected?.id == last.id }
+    assert(table.numberOfRows == 215 && table.selectedRowIndexes == [99])
+    try fm.removeItem(at: folder.appendingPathComponent(last.name))
+    try refresh()
+    try wait { store.selection.isEmpty && store.selected == nil }
+    assert(!store.canDelete && table.selectedRowIndexes.isEmpty)
+
+    // Dispatch the table's real double action with a deterministic clicked row.
+    final class Click: NSTableView {
+      var row = 0
+      override var clickedRow: Int { row }
+    }
+    let click = Click()
+    click.row = 1
+    assert(NSApp.sendAction(table.doubleAction!, to: table.target, from: click))
+    click.row = 0
+    assert(NSApp.sendAction(table.doubleAction!, to: table.target, from: click))
+    try wait { store.view == directory && store.entries.first?.name == "only" }
+    layout()
+    assert(store.history == [0] && table.numberOfRows == 1)
+    assert(table.visibleRect.contains(table.rect(ofRow: 0)), "new folder must be visible")
+    _ = cell(0)
+    store.goBack()
+    try wait { store.view == 0 && store.entries.count == 100 }
+    layout()
+    assert(table.numberOfRows == 101)
+    var checked = false
+    store.render = { [weak store] in
+      guard let store, store.view == directory else { return }
+      checked = true
+      assert(store.entries.isEmpty && !store.listHasMore && store.selection.isEmpty)
+    }
+    store.navigate(directory)
+    try wait { store.view == directory && store.entries.count == 1 }
+    store.render = nil
+    assert(checked)
+    try fm.removeItem(at: sub)
+    try refresh()
+    try wait { store.view == 0 && store.entries.count == 100 }
+    layout()
+    assert(table.numberOfRows == 101 && !store.entries.contains(where: { $0.dir }))
+    store.loadList(reset: false)
+    store.rescan()
+    table.selectRowIndexes([1], byExtendingSelection: false)
+    assert(store.entries.isEmpty && store.selection.isEmpty)
+    try wait { store.status.done && !store.listLoading && store.entries.count == 100 }
+    layout()
+    assert(table.numberOfRows == 101 && table.selectedRowIndexes.isEmpty)
+    store.loadList(reset: false)
+    store.close()
+    assert(store.entries.isEmpty && !store.listHasMore && !store.listLoading && !store.canDelete)
+  }
+}

@@ -23,6 +23,13 @@ uses disposable directories for deletion and Trash/Undo checks. The renderer
 smoke test exercises the real WebKit bridge without opening a window; it does
 not measure visible animation performance or test the physical Touch Bar.
 
+For a focused check, run `macos/test.sh --list-only`. It builds the Rust
+bridge and exercises the native list in a hidden AppKit window, with synthetic
+files and injected volume results. Tests cover selection across live changes,
+paging, size modes, navigation, removal, and stale requests. They dispatch
+AppKit actions in process. This subset does not exercise Finder, Trash, the
+WebKit map, or physical mouse and display timing.
+
 ## SSD scanning and measurement
 
 The Darwin scanner preserves the upstream approach: work stealing, one reusable

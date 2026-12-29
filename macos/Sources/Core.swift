@@ -207,10 +207,16 @@ enum FinderAccess {
   @Published var selected: Entry?
   @Published var entries = [ListEntry]()
   private var listRevision: UInt32?
+  // A live refresh keeps a pending append. Hiding or changing size mode
+  // cancels it and restores only the rows that were actually published.
+  private var listWindow = 100
+  private var requestedRows = 0
   @Published private(set) var listLoading = false
   @Published private(set) var listHasMore = false
   private var listRequest: UInt64 = 0
-  @Published var listVisible = false
+  @Published var listVisible = false {
+    didSet { if listVisible != oldValue { listVisibilityChanged() } }
+  }
   @Published var inspectorVisible = true
   @Published var volumes = [Volume]()
   @Published var categories = [CategoryTotal]()
@@ -584,11 +590,7 @@ enum FinderAccess {
     let gen = generation
     root = location
     view = 0
-    selection = []
-    selected = nil
-    entries = []
-    listHasMore = false
-    listLoading = false
+    clearListContext()
     categories = []
     categoryFilter = nil
     crumbs = []
@@ -662,7 +664,7 @@ enum FinderAccess {
           self.timer?.invalidate()
           self.timer = nil
           self.refreshNav()
-          self.loadList(reset: true, minimumRows: self.entries.count)
+          self.loadList(reset: true, minimumRows: self.requestedRows)
           self.refreshSelection()
           self.scheduleDirty()
         }
@@ -695,6 +697,7 @@ enum FinderAccess {
     watchID = nil
     handle?.cancel()
     handle = nil
+    clearListContext()
     root = nil
     webReady = false
   }
@@ -724,10 +727,20 @@ enum FinderAccess {
       }
     }
   }
-  private func switchView(to id: UInt32) {
+  private func clearListContext() {
+    listRequest &+= 1
+    listWindow = 100
+    requestedRows = 0
+    listRevision = nil
+    listLoading = false
+    listHasMore = false
     entries = []
     selection = []
     selected = nil
+  }
+
+  private func switchView(to id: UInt32) {
+    clearListContext()
     crumbs = []
     up = nil
     categories = []
@@ -756,12 +769,24 @@ enum FinderAccess {
   }
 
   private func refreshSelection() {
-    guard let id = selection.min(), let core = handle else { return }
+    guard !selection.isEmpty, let core = handle else { return }
     let gen = generation
+    let snapshot = selection
     worker.async { [weak self] in
-      let result = try? decode(Entry.self, ts_details(core.pointer, id))
+      // A re-sort can move a selected file beyond the loaded prefix. Only
+      // drop deleted IDs, without stat-ing every file in a multi-selection.
+      var ids = Array(snapshot)
+      let count = ids.withUnsafeMutableBufferPointer {
+        ts_live_ids(core.pointer, $0.baseAddress, $0.count)
+      }
+      let live = count == ids.count ? snapshot : Set(ids.prefix(count))
+      let result = live.min().flatMap { try? decode(Entry.self, ts_details(core.pointer, $0)) }
       DispatchQueue.main.async {
-        guard let self, self.generation == gen, self.selection.min() == id else { return }
+        guard let self, self.generation == gen, self.selection == snapshot else { return }
+        if live != snapshot {
+          self.selection = live
+          self.changed()
+        }
         if self.selected != result { self.selected = result }
       }
     }
@@ -790,10 +815,17 @@ enum FinderAccess {
       }
     }
   }
+
+  private func listVisibilityChanged() {
+    if !listVisible { entries = [] }
+    loadList(reset: true)
+  }
+
   func loadList(reset: Bool, minimumRows: Int = 100) {
     if reset {
       listRequest &+= 1
       listRevision = nil
+      requestedRows = 0
       if !listVisible || handle == nil {
         listLoading = false
         listHasMore = false
@@ -809,12 +841,14 @@ enum FinderAccess {
     let id = view
     let logical = logical
     let offset = reset ? 0 : entries.count
-    let limit = max(100, minimumRows)
+    let limit = reset ? max(listWindow, minimumRows) : 100
+    requestedRows = offset + limit
     worker.async { [weak self] in
       let page = try? decode(
         ListPage.self, ts_list_page(core.pointer, id, UInt32(offset), UInt32(limit), logical))
       DispatchQueue.main.async {
         guard let self, self.generation == gen, self.listRequest == request else { return }
+        self.requestedRows = 0
         self.listLoading = false
         guard self.listVisible, self.view == id, self.logical == logical else { return }
         guard let page else {
@@ -833,6 +867,7 @@ enum FinderAccess {
           self.loadList(reset: true, minimumRows: offset + limit)
           return
         }
+        self.listWindow = max(100, self.entries.count)
         self.listRevision = page.rev
         if self.listHasMore != page.hasMore { self.listHasMore = page.hasMore }
       }

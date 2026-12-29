@@ -245,6 +245,35 @@ pub unsafe extern "C" fn ts_tile_name(h: *const std::ffi::c_void, id: u32) -> Bu
     Buffer::new(t.name_lossy(id).into_bytes())
 }
 
+/// Filter a selection against the entire tree, including items outside the loaded pages.
+/// # Safety
+/// `h` is null or a live handle, not concurrently released. `ids` is null or
+/// uniquely writable for `count` initialized u32s for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_live_ids(
+    h: *const std::ffi::c_void,
+    ids: *mut u32,
+    count: usize,
+) -> usize {
+    let Some(s) = (unsafe { session(h.cast()) }) else {
+        return 0;
+    };
+    if ids.is_null() || count == 0 {
+        return 0;
+    }
+    let ids = unsafe { std::slice::from_raw_parts_mut(ids, count) };
+    let tree = s.tree.read().unwrap_or_else(|e| e.into_inner());
+    let mut kept = 0;
+    for i in 0..ids.len() {
+        let id = NodeId(ids[i]);
+        if id.index() < tree.len() && !tree.is_deleted(id) {
+            ids[kept] = id.0;
+            kept += 1;
+        }
+    }
+    kept
+}
+
 fn modified_ms(path: &Path, identity: Option<(i32, u64)>) -> Option<i64> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if identity != Some((meta.dev() as i32, meta.ino())) {
