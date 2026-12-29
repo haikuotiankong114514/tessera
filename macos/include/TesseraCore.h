@@ -29,6 +29,8 @@ TSBuffer ts_list_page(const void *session, uint32_t id, uint32_t offset, uint32_
 TSBuffer ts_search(const void *session, const uint8_t *query, size_t len, bool logical);
 // May be called from the main thread while a worker is searching.
 void ts_search_clear(const void *session);
+// Atomically cancel a running ts_items_page without clearing map highlights.
+void ts_cancel_items(const void *session);
 // search=0 lists view children, otherwise use the id returned by ts_search.
 // sort: 0 disk, 1 logical, 2 name (case-insensitive), 3 modified (Unix ms).
 // Unknown timestamps sort last. Ties always use increasing node ID.
