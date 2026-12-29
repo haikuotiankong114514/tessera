@@ -121,6 +121,14 @@ def animation_pacing(data):
         result["slowAfterHeavyDraw"] = data["slowAfterHeavyDraw"]
     if number(data.get("beforeMaxDrawMs")):
         result["beforeMaxDrawMs"] = data["beforeMaxDrawMs"]
+    below, longest = data.get("windowsBelow55"), data.get("longestBelow55")
+    if (integer(below) and integer(longest) and longest <= below <= data["windows"]
+            and bool(longest) == bool(below)):
+        result.update(windowsBelow55=below, longestBelow55=longest)
+    first, last = data.get("first60Fps"), data.get("last60Fps")
+    if data["windows"] >= 60 and number(first) and number(last):
+        result.update(first60Fps=round(first, 3), last60Fps=round(last, 3),
+                      nonOverlappingRanges=data["windows"] >= 120)
     return result
 
 
@@ -295,6 +303,10 @@ def summarize(data, split=None):
                 "Percentiles round up to 0.25 ms bins capped at 250 ms.")
             if not pacing["hasContinuousSecond"]:
                 result["notes"].append("No full second of continuous animation was recorded.")
+            if "first60Fps" in pacing:
+                result["notes"].append(
+                    "first60Fps and last60Fps pool the first and last 60 full animation windows. "
+                    "The two ranges overlap when there are fewer than 120 windows.")
     if "motion" in renderer:
         run = motion_run(renderer["motion"], result.get("animationPacing"))
         if run is not None:

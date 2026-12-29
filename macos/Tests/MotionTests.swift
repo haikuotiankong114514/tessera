@@ -2,11 +2,32 @@ import AppKit
 import SwiftUI
 import WebKit
 
+// Polling every 200 ms misses both ends of a pause and can miss a short
+// foreground visit entirely. Account for transitions on AppKit's clock.
+private struct ForegroundClock {
+  private var accumulated = 0.0
+  private var entered: TimeInterval?
+  var running: Bool { entered != nil }
+
+  mutating func setRunning(_ value: Bool, at now: TimeInterval) -> Bool {
+    guard value != running else { return false }
+    if let entered { accumulated += now - entered }
+    entered = value ? now : nil
+    return true
+  }
+
+  func elapsed(at now: TimeInterval) -> TimeInterval {
+    accumulated + (entered.map { now - $0 } ?? 0)
+  }
+}
+
 /// A foreground probe built separately from the application. Exercise the real
 /// SwiftUI panels, WebKit renderer, scheme handler, Rust scan and live updates.
 /// Never open a user-supplied scan path or persist browser settings.
 @main @MainActor final class MotionTests: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var window: NSWindow?
+  private weak var motionWeb: WKWebView?
+  private var foregroundClock = ForegroundClock()
   private var stopping = false
   private let output: URL
   private let seconds: Int
@@ -72,6 +93,20 @@ import WebKit
     return .terminateCancel
   }
 
+  func applicationDidBecomeActive(_ notification: Notification) { updateForeground() }
+  func applicationDidResignActive(_ notification: Notification) { updateForeground() }
+  func windowDidChangeOcclusionState(_ notification: Notification) { updateForeground() }
+
+  private func updateForeground() {
+    guard let web = motionWeb, let window else { return }
+    // Store.active mirrors app activation on a later main-actor task. Read
+    // AppKit directly here so that timer and clock change at the same edge.
+    let active = NSApp.isActive && window.occlusionState.contains(.visible)
+    guard foregroundClock.setRunning(active, at: ProcessInfo.processInfo.systemUptime) else { return }
+    web.callAsyncJavaScript("window.motionPaused = paused", arguments: ["paused": !active],
+                            in: nil, in: .page)
+  }
+
   private func findWebView(_ view: NSView) -> WKWebView? {
     if let web = view as? WKWebView { return web }
     for child in view.subviews {
@@ -92,7 +127,8 @@ import WebKit
 
   private func record(_ pacing: [String: Any]) {
     for key in ["intervals", "over25ms", "over50ms", "maxIntervalMs", "p95ms", "p99ms",
-                "drawP95ms", "lastFps", "worstFps", "slowAfterHeavyDraw"] {
+                "drawP95ms", "lastFps", "worstFps", "slowAfterHeavyDraw", "windows",
+                "first60Fps", "last60Fps", "windowsBelow55", "longestBelow55"] {
       progress[key] = pacing[key]
     }
     let active = pacing["activeMs"] as? Double ?? 0
@@ -148,6 +184,7 @@ import WebKit
     _ = try await evaluate(web, """
       const canvas = document.getElementById('map');
       let i = 0;
+      window.motionPaused = true;
       window.motionTimer = setInterval(() => {
         if (document.hidden || window.motionPaused) return;
         canvas.dispatchEvent(new PointerEvent('pointermove', {
@@ -167,27 +204,25 @@ import WebKit
     try publish("running")
     let clock = ContinuousClock()
     let start = clock.now
-    var last = ProcessInfo.processInfo.systemUptime, visible = 0.0, previous: Bool?
+    motionWeb = web
+    defer { motionWeb = nil }
+    var visible = 0.0, previous: Bool?
     var tick = -1, changes = 0, fallbacks = 0, nextReport = 0
     var pending: UInt32?
     while !stopping {
+      updateForeground()
       let wall = Int(start.duration(to: clock.now).components.seconds)
-      let now = ProcessInfo.processInfo.systemUptime
-      let foreground = NSApp.isActive && store.active && panel.occlusionState.contains(.visible)
-      if foreground && previous == true { visible += now - last }
-      last = now
+      let foreground = foregroundClock.running
+      visible = foregroundClock.elapsed(at: ProcessInfo.processInfo.systemUptime)
       progress["elapsed"] = wall
       progress["foregroundSeconds"] = visible
+      progress["paused"] = !foreground
       if visible >= Double(seconds) || wall >= 2 * seconds + 30
         || generation != store.generation || !store.webReady { break }
-      let suspended = !foreground
       if foreground != previous {
-        web.callAsyncJavaScript("window.motionPaused = paused", arguments: ["paused": suspended],
-                                in: nil, in: .page)
-        progress["paused"] = suspended
         nextReport = wall
         previous = foreground
-        if suspended { panel.title = "Tessera Motion · Paused" }
+        if !foreground { panel.title = "Tessera Motion · Paused" }
       }
       if wall >= nextReport {
         // Do not wake a suspended WebContent process. Keep the last snapshot
@@ -205,7 +240,8 @@ import WebKit
         try publish("running")
         nextReport = wall + 10
       }
-      if foreground && Int(visible) != tick {
+      // Activation can change while awaiting the WebKit snapshot.
+      if foreground && foregroundClock.running && store.active && !stopping && Int(visible) != tick {
         tick = Int(visible)
         panel.title = "Tessera Motion · \(tick) / \(seconds) s"
         if let id = store.categoryFilter { store.setCategory(id) }
@@ -230,6 +266,13 @@ import WebKit
       try await Task.sleep(for: .milliseconds(200))
     }
 
+    // A close request can end the loop between two polls. Include that
+    // partial interval, then stop sending timer changes during export.
+    motionWeb = nil
+    visible = foregroundClock.elapsed(at: ProcessInfo.processInfo.systemUptime)
+    progress["elapsed"] = Int(start.duration(to: clock.now).components.seconds)
+    progress["foregroundSeconds"] = visible
+    progress["paused"] = !foregroundClock.running
     guard var renderer = try await evaluate(web, """
       clearInterval(window.motionTimer);
       return window.tessera.measure();

@@ -66,12 +66,18 @@ let active = 0, last: number | undefined, updated = -1000, step = -1, phase = -1
 let finished = false;
 function summary(p: FramePacing) {
   const s = p.snapshot();
+  const trend = s.first60Fps !== undefined && s.last60Fps !== undefined
+    ? 'first / last 60 windows ' + s.first60Fps.toFixed(2) + ' / ' + s.last60Fps.toFixed(2) + ' fps' +
+      (s.windows < 120 ? ' (overlap)' : '')
+    : 'first / last 60 windows pending';
   return [s.intervals + ' gaps', (s.activeMs / 1000).toFixed(1) + ' s',
     (s.intervals * 1000 / (s.activeMs || 1)).toFixed(1) + ' fps',
     'P95 ' + s.p95ms, 'P99 ' + s.p99ms, 'draw P95 ' + s.drawP95ms,
     '>25 ms ' + s.over25ms, 'longest run ' + s.longestOver25ms,
     'max ' + s.maxIntervalMs.toFixed(1), 'worst 1s ' + s.worstFps.toFixed(1) + ' fps',
-    'after heavy draw ' + s.slowAfterHeavyDraw, 'before max ' + s.beforeMaxDrawMs.toFixed(1)].join(' · ');
+    'after heavy draw ' + s.slowAfterHeavyDraw, 'before max ' + s.beforeMaxDrawMs.toFixed(1),
+    ...(p === pacing ? [trend, 'below 55 fps ' + s.windowsBelow55 + ' / ' + s.windows +
+      ' windows (longest ' + s.longestBelow55 + ')'] : [])].join(' · ');
 }
 function report() {
   const title = (finished ? 'Complete' : document.hidden ? 'Paused' : phases[phase] ?? 'Ready') +

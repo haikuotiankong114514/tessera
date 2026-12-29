@@ -46,6 +46,21 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["slowAfterHeavyDraw"], 1)
         self.assertEqual(result["worstFps"], 46)
         self.assertNotIn("path", result)
+        self.assertNotIn("windowsBelow55", result)
+        self.assertNotIn("first60Fps", result)
+        p.update(windowsBelow55=15, longestBelow55=5, first60Fps=60, last60Fps=58.75)
+        trend = summarize(data)["animationPacing"]
+        self.assertEqual((trend["windowsBelow55"], trend["longestBelow55"]), (15, 5))
+        self.assertEqual((trend["first60Fps"], trend["last60Fps"]), (60, 58.75))
+        self.assertTrue(trend["nonOverlappingRanges"])
+        p.update(windows=119, longestBelow55=16)
+        trend = summarize(data)["animationPacing"]
+        self.assertFalse(trend["nonOverlappingRanges"])
+        self.assertNotIn("windowsBelow55", trend)
+        p.update(windows=59)
+        self.assertNotIn("first60Fps", summarize(data)["animationPacing"])
+        p.update(windows=120, first60Fps=True)
+        self.assertNotIn("first60Fps", summarize(data)["animationPacing"])
         p.update(windows=0, longestBurstMs=500)
         brief = summarize(data)["animationPacing"]
         self.assertFalse(brief["hasContinuousSecond"])

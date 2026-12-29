@@ -136,6 +136,9 @@ in `manualRefreshes`.
 
 The default is 1,800 foreground seconds. The window title shows elapsed
 foreground time. Switching away or hiding the window pauses the workload.
+The probe times activation and visibility changes directly. The renderer
+counts its own animation intervals, so the two clocks can differ slightly
+at startup, resumption and shutdown.
 The test stops after twice the requested duration plus 30 wall-clock seconds.
 Close the window to export an interrupted run. Check for Reduce Motion
 and keep window dimensions, display refresh, power and background load
@@ -172,6 +175,14 @@ Percentiles use 0.25 ms histogram bins capped at 250 ms. The maximum interval
 is exact. Compare the slowest full window, P95, P99 and runs above 25 ms
 with CPU draw cost. These measure callback cadence and command submission.
 Use Instruments to confirm presentation timing on a physical display.
+
+For a sustained run, compare `first60Fps` and `last60Fps`. Each divides
+the total intervals by the total duration of its 60 complete animation
+windows. They appear after 60 windows and overlap until 120. Check
+`nonOverlappingRanges` in the summary. `windowsBelow55` counts complete
+windows below 55 FPS and `longestBelow55` measures the longest consecutive
+run. Pauses break a run. This threshold flags deeper slowdowns on a 60 Hz
+display. Individual missed deadlines can occur even above 55 FPS.
 
 The `slowFrames` section analyzes up to 120 recent animation gaps above
 25 ms. It separates the preceding draw, synchronous decode and application

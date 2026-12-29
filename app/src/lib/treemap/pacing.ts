@@ -3,6 +3,7 @@
 // capped at 250 ms. The exact largest interval is recorded separately.
 const scale = 4;
 const last = 250 * scale;
+const trendWindows = 60;
 class Histogram {
   private bins = new Float64Array(last + 1);
   add(ms: number) {
@@ -28,17 +29,51 @@ export class FramePacing {
   private burstMs = 0;
   private windowMs = 0;
   private windowFrames = 0;
+  private recentFrames = new Float64Array(trendWindows);
+  private recentMs = new Float64Array(trendWindows);
+  private first60Fps = 0;
+  private below55Streak = 0;
   private streak = 0;
   private previousDraw = 0;
   private totals = {
     intervals: 0, activeMs: 0, longestBurstMs: 0, over20ms: 0, over25ms: 0, over50ms: 0,
     longestOver25ms: 0, maxIntervalMs: 0, windows: 0, firstFps: 0, lastFps: 0, worstFps: 0,
+    windowsBelow55: 0, longestBelow55: 0,
     slowAfterHeavyDraw: 0, beforeMaxDrawMs: 0,
   };
 
   endBurst() {
     this.previous = null;
-    this.windowFrames = this.windowMs = this.burstMs = this.streak = 0;
+    this.windowFrames = this.windowMs = this.burstMs = this.streak = this.below55Streak = 0;
+  }
+
+  // A window includes the entire interval that crossed one second. Weight
+  // by its actual duration so a long stall still counts in full.
+  private recentFps() {
+    let frames = 0, ms = 0;
+    for (let i = 0; i < trendWindows; i++) {
+      frames += this.recentFrames[i];
+      ms += this.recentMs[i];
+    }
+    return frames * 1000 / ms;
+  }
+
+  private finishWindow() {
+    const s = this.totals;
+    const fps = this.windowFrames * 1000 / this.windowMs;
+    if (!s.windows) s.firstFps = s.worstFps = fps;
+    s.lastFps = fps;
+    s.worstFps = Math.min(s.worstFps, fps);
+    if (fps < 55) {
+      s.windowsBelow55++;
+      s.longestBelow55 = Math.max(s.longestBelow55, ++this.below55Streak);
+    } else this.below55Streak = 0;
+    const slot = s.windows % trendWindows;
+    this.recentFrames[slot] = this.windowFrames;
+    this.recentMs[slot] = this.windowMs;
+    s.windows++;
+    if (s.windows === trendWindows) this.first60Fps = this.recentFps();
+    this.windowFrames = this.windowMs = 0;
   }
 
   frame(now: number, continues: boolean, drawMs: number) {
@@ -69,14 +104,7 @@ export class FramePacing {
       if (ms > 50) s.over50ms++;
       this.windowFrames++;
       this.windowMs += ms;
-      if (this.windowMs >= 1000) {
-        const fps = this.windowFrames * 1000 / this.windowMs;
-        if (!s.windows) s.firstFps = s.worstFps = fps;
-        s.windows++;
-        s.lastFps = fps;
-        s.worstFps = Math.min(s.worstFps, fps);
-        this.windowFrames = this.windowMs = 0;
-      }
+      if (this.windowMs >= 1000) this.finishWindow();
     }
     this.previousDraw = drawMs;
     if (continues) this.previous = now;
@@ -89,6 +117,9 @@ export class FramePacing {
     const n = this.totals.intervals;
     return {
       ...this.totals,
+      ...(this.totals.windows >= trendWindows && {
+        first60Fps: this.first60Fps, last60Fps: this.recentFps(),
+      }),
       p50ms: this.intervals.quantile(n, 0.50),
       p95ms: this.intervals.quantile(n, 0.95),
       p99ms: this.intervals.quantile(n, 0.99),
