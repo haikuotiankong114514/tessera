@@ -92,14 +92,14 @@ private struct SearchReply: Decodable {
 }
 
 struct Nav: Decodable {
-  struct Crumb: Decodable {
+  struct Crumb: Decodable, Equatable {
     let id: UInt32
     let name: String
   }
   let up: UInt32?
   let crumbs: [Crumb]
 }
-struct CategoryTotal: Decodable, Identifiable {
+struct CategoryTotal: Decodable, Identifiable, Equatable {
   let id: Int
   let bytes: UInt64
   var ageLabel: String {
@@ -156,6 +156,13 @@ func reasonText(_ key: String) -> String {
   func update(_ value: RenderStatus?) {
     if status != value { status = value }
   }
+}
+
+// Only the inspector observes the legend. The map receives the active
+// filter through its existing render callback, even when the pane is closed.
+@MainActor final class MapLegend: ObservableObject {
+  @Published fileprivate(set) var totals = [CategoryTotal]()
+  @Published fileprivate(set) var filter: Int?
 }
 
 struct RenderStatus: Decodable, Equatable {
@@ -333,8 +340,9 @@ enum FinderAccess {
     didSet { browser.inspectorVisible = inspectorVisible }
   }
   @Published var volumes = [Volume]()
-  @Published var categories = [CategoryTotal]()
-  @Published var categoryFilter: Int?
+  let legend = MapLegend()
+  var categories: [CategoryTotal] { legend.totals }
+  var categoryFilter: Int? { legend.filter }
   @Published var crumbs = [Nav.Crumb]()
   @Published var up: UInt32?
   @Published var notice: String?
@@ -741,8 +749,8 @@ enum FinderAccess {
     root = location
     view = 0
     clearListContext()
-    categories = []
-    categoryFilter = nil
+    legend.totals = []
+    legend.filter = nil
     crumbs = []
     up = nil
     history = []
@@ -873,8 +881,8 @@ enum FinderAccess {
   }
   func setColorByAge(_ value: Bool) {
     guard value != colorByAge else { return }
-    categoryFilter = nil
-    categories = []
+    legend.filter = nil
+    legend.totals = []
     colorByAge = value
     changed()
     refreshNav()
@@ -1170,7 +1178,7 @@ enum FinderAccess {
     clearListContext(keepingResults: isSearching)
     crumbs = []
     up = nil
-    categories = []
+    legend.totals = []
     view = id
     changed()
     if !isSearching { loadList(reset: true) }
@@ -1250,12 +1258,12 @@ enum FinderAccess {
         self.forward = []
         self.switchView(to: live)
       }
-      self.up = nav.up
-      self.crumbs = nav.crumbs
-      self.categories = categories
+      if self.up != nav.up { self.up = nav.up }
+      if self.crumbs != nav.crumbs { self.crumbs = nav.crumbs }
+      if self.categories != categories { self.legend.totals = categories }
       if let filter = self.categoryFilter, !categories.contains(where: { $0.id == filter }) {
-        self.categoryFilter = nil
-        self.changed()
+        self.legend.filter = nil
+        self.render?()
       }
     }
   }
@@ -1405,8 +1413,8 @@ enum FinderAccess {
     }
   }
   func setCategory(_ id: Int) {
-    categoryFilter = categoryFilter == id ? nil : id
-    changed()
+    legend.filter = categoryFilter == id ? nil : id
+    render?()
   }
   func reveal() {
     if let entry = selected {

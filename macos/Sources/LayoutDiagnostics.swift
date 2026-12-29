@@ -14,11 +14,11 @@ struct LayoutDiagnostics {
   mutating func record(
     session: UInt64, id: UInt64, generation: UInt32, view: UInt32, width: Float, height: Float,
     force: Bool, bytes: Int, queued: UInt64, started: UInt64, returned: UInt64, copied: UInt64,
-    received: UInt64, finished: UInt64
+    received: UInt64, finished: UInt64, mainCpuQueued: UInt64 = 0, mainCpuReceived: UInt64 = 0
   ) {
     guard session == self.session else { return }
     if samples.count == 120 { samples.removeFirst() }
-    samples.append([
+    var sample: [String: Any] = [
       "id": id, "generation": generation, "view": view, "width": width, "height": height,
       "force": force, "status": bytes == 0 ? 204 : 200, "bytes": bytes,
       "queueMs": Double(started - queued) / 1e6,
@@ -26,7 +26,13 @@ struct LayoutDiagnostics {
       "copyMs": Double(copied - returned) / 1e6,
       "mainMs": Double(received - copied) / 1e6,
       "finishMs": Double(finished - received) / 1e6,
-    ])
+    ]
+    // Both CPU readings are on the main thread. They span queued to received,
+    // including time while the worker ran. Darwin returns zero on failure.
+    if mainCpuQueued > 0, mainCpuReceived >= mainCpuQueued {
+      sample["mainThreadCpuMs"] = Double(mainCpuReceived - mainCpuQueued) / 1e6
+    }
+    samples.append(sample)
   }
 
   func report(generation: UInt32, scan: ScanStatus, renderer: [String: Any], interactive: Bool)

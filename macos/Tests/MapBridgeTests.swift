@@ -26,6 +26,37 @@ private final class LayoutTask: NSObject, WKURLSchemeTask {
 }
 
 extension NativeTests {
+  @MainActor private static func testLegendUpdates() {
+    let store = Store(volumeReader: { ([], []) })
+    defer { store.close() }
+    var all = 0, legend = 0
+    var filters = [Int?]()
+    let global = store.objectWillChange.sink { all += 1 }
+    let local = store.legend.objectWillChange.sink { legend += 1 }
+    store.render = { [weak store] in filters.append(store?.categoryFilter) }
+    withExtendedLifetime((global, local)) {
+      for _ in 0..<50 {
+        store.setCategory(3)
+        store.setCategory(3)
+      }
+      assert(all == 0 && legend == 100 && filters.count == 100)
+      for (i, filter) in filters.enumerated() {
+        assert(filter == (i.isMultiple(of: 2) ? 3 : nil))
+      }
+    }
+  }
+
+  private static func testMainCPUTime() {
+    var trace = LayoutDiagnostics()
+    for (before, after): (UInt64, UInt64) in [(0, 1), (2, 0), (3, 2), (4, 4), (5, 500_005)] {
+      trace.record(session: 0, id: before, generation: 1, view: 0, width: 2, height: 3,
+                   force: false, bytes: 0, queued: 0, started: 100, returned: 200, copied: 300,
+                   received: 700_300, finished: 800_000, mainCpuQueued: before, mainCpuReceived: after)
+    }
+    assert(trace.samples.compactMap { $0["mainThreadCpuMs"] as? Double } == [0, 0.5])
+    assert(trace.samples.allSatisfy { $0["mainMs"] as? Double == 0.7 })
+  }
+
   @MainActor private static func testRenderReadout() {
     let store = Store(volumeReader: { ([], []) })
     defer { store.close() }
@@ -50,6 +81,8 @@ extension NativeTests {
 
   @MainActor static func testMapBridge(in root: URL) throws {
     testRenderReadout()
+    testLegendUpdates()
+    testMainCPUTime()
     try testMapLevelBridge(in: root)
     let dir = root.appendingPathComponent("layout")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)

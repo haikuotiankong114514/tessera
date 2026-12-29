@@ -84,10 +84,10 @@ function markFrame(phase: Phase) {
 }
 function recordFrame(now: number, continues: boolean, startedMs: number) {
   pacing?.frame(now, continues, engine.lastDrawMs);
-  slowFrames?.frame(continuing, now, startedMs);
   const phase = trigger?.phase ?? continuing?.phase;
   // WebKit can assign a frame timestamp earlier than a same-frame event.
   const wait = trigger && now >= trigger.at ? now - trigger.at : undefined;
+  slowFrames?.frame(continuing, now, startedMs, trigger?.phase, wait);
   const interval = continuing && now > continuing.at ? now - continuing.at : undefined;
   if (phase && (wait !== undefined || interval !== undefined)) {
     const sample: FrameSample = { phase };

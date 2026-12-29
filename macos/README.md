@@ -183,6 +183,13 @@ did not supply the data. A matching request alone cannot explain a stall.
 The traces have independent retention limits, so older gaps may outlive
 their layout records. Use `animationPacing` for session-wide totals.
 
+`byPreviousPhase` can include a phase inherited from an earlier frame.
+`byTrigger` groups gaps by the first new event marked for the callback
+that ends the gap. `none` means the animation continued without a new
+mark. An event can arrive after the stall started. Its `waitMs` runs to
+the callback timestamp and is omitted when WebKit timestamps that frame
+earlier than the event.
+
 ## SSD scanning and measurement
 
 The Darwin scanner preserves the upstream approach: work stealing, one reusable
@@ -237,6 +244,7 @@ Older exports contain aggregate successful round trips only.
 | `queueMs` | From dispatch to the serial core worker starting |
 | `rustMs`, `copyMs` | Rust layout call, then Swift copying and freeing the buffer |
 | `mainMs`, `finishMs` | Returning to the main queue, then completing the URL scheme response |
+| `mainThreadCpuMs` | CPU used by the main thread from enqueue to callback entry, when available |
 | `roundTripMs` | Browser request start through body receipt, or response headers for 204 |
 | `decodedMs`, `applyMs` | Decoding then applying the layout to the engine |
 | `nextFrameMs` | From applying the layout to an animation frame callback, when available |
@@ -247,6 +255,10 @@ runs from that trigger to the animation callback timestamp. `intervalMs`
 is only recorded while the engine schedules continued animation. Intervals
 do not bridge inactive or hidden periods. `over25ms` counts samples longer
 than 25 ms. The observer never keeps an idle drawing loop awake.
+
+Compare `mainThreadCpuMs` with the elapsed time from enqueue to callback
+entry. This includes any UI work while the worker was running. Adding it
+to the elapsed stages would count that time twice.
 
 The per-request remainder `unattributedMs` includes unmeasured scheduling and
 transport, plus clock precision effects. It can be negative. A callback does

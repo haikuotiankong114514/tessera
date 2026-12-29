@@ -493,15 +493,17 @@ struct Content: View {
     }
   }
 }
-struct Inspector: View {
-  @ObservedObject var store: Store
+private struct InspectorLegend: View {
+  @ObservedObject var legend: MapLegend
+  let colorByAge: Bool
+  let select: (Int) -> Void
   @Environment(\.colorScheme) private var scheme
 
   // The five default age bands and file categories use the renderer's
   // tones in app/src/lib/theme.ts for both appearances.
   private func swatch(_ index: Int) -> Color {
     let colors: [Int]
-    switch (store.colorByAge, scheme) {
+    switch (colorByAge, scheme) {
     case (true, .dark): colors = [0x872c2e, 0x7a2d57, 0x633571, 0x463e7a, 0x0d4774]
     case (true, _): colors = [0xe99e9f, 0xde9fc1, 0xcca6d7, 0xb3addf, 0x85b4da]
     case (false, .dark):
@@ -516,6 +518,37 @@ struct Inspector: View {
     return Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
                  blue: Double(rgb & 255) / 255)
   }
+  var body: some View {
+    if !legend.totals.isEmpty {
+      Divider()
+      Text(colorByAge ? tr("Time Since Modified", "距上次修改") : tr("File Types", "文件类型"))
+        .font(.headline)
+      ForEach(legend.totals) { category in
+        Button {
+          select(category.id)
+        } label: {
+          HStack {
+            Circle().fill(swatch(category.id)).frame(width: 12, height: 12)
+              .overlay(Circle().stroke(.secondary.opacity(0.5)))
+            Text(colorByAge ? category.ageLabel : category.label)
+            if legend.filter == category.id { Image(systemName: "checkmark") }
+            Spacer()
+            Text(sizeText(category.bytes)).monospacedDigit().foregroundStyle(.secondary)
+          }
+        }.buttonStyle(.plain).font(.caption)
+          .accessibilityAddTraits(legend.filter == category.id ? .isSelected : [])
+      }
+      if colorByAge {
+        Text(tr("Approximate ages. Folder colors use a size-weighted average.",
+                "时间为估算值。文件夹颜色按文件大小加权平均。"))
+          .font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
+}
+
+struct Inspector: View {
+  @ObservedObject var store: Store
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
@@ -572,31 +605,7 @@ struct Inspector: View {
             .callout
           ).foregroundStyle(.secondary)
         }
-        if !store.categories.isEmpty {
-            Divider()
-            Text(store.colorByAge ? tr("Time Since Modified", "距上次修改") : tr("File Types", "文件类型"))
-              .font(.headline)
-            ForEach(store.categories) { category in
-              Button {
-                store.setCategory(category.id)
-              } label: {
-                HStack {
-                  Circle().fill(swatch(category.id)).frame(width: 12, height: 12)
-                    .overlay(Circle().stroke(.secondary.opacity(0.5)))
-                  Text(store.colorByAge ? category.ageLabel : category.label)
-                  if store.categoryFilter == category.id { Image(systemName: "checkmark") }
-                  Spacer()
-                  Text(sizeText(category.bytes)).monospacedDigit().foregroundStyle(.secondary)
-                }
-              }.buttonStyle(.plain).font(.caption)
-                .accessibilityAddTraits(store.categoryFilter == category.id ? .isSelected : [])
-            }
-            if store.colorByAge {
-              Text(tr("Approximate ages. Folder colors use a size-weighted average.",
-                      "时间为估算值。文件夹颜色按文件大小加权平均。"))
-                .font(.caption).foregroundStyle(.secondary)
-            }
-        }
+        InspectorLegend(legend: store.legend, colorByAge: store.colorByAge, select: store.setCategory)
       }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
     }.background(.background)
   }

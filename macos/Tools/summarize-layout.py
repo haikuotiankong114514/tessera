@@ -166,6 +166,19 @@ def slow_frames(renderer, paired_layouts):
         "withHeavyLayoutWork": sum(g["layoutWorkMs"] > 1000 / 60 for g in gaps),
     }
 
+    # Legacy exports have no trigger field. Only an explicit "none" means
+    # that the animation continued without a fresh mark for this callback.
+    by_trigger = {}
+    for trigger in (*PHASES, "none"):
+        group = [g for g in gaps if g.get("trigger") == trigger]
+        if group:
+            by_trigger[trigger] = {"rows": len(group)}
+            if trigger != "none":
+                by_trigger[trigger]["waitMs"] = percentiles(
+                    g["waitMs"] for g in group if number(g.get("waitMs")))
+    if by_trigger:
+        result["byTrigger"] = by_trigger
+
     def overlaps(gap, start, duration):
         return max(gap["startMs"], start) < min(gap["endMs"], start + duration)
 
@@ -192,6 +205,9 @@ def slow_frames(renderer, paired_layouts):
     result["nativeStagesMs"] = {
         stage: percentiles(row[stage] for row in matches if number(row.get(stage))) for stage in STAGES
     }
+    cpu = [row["mainThreadCpuMs"] for row in matches if number(row.get("mainThreadCpuMs"))]
+    if cpu:
+        result["mainThreadCpuMs"] = percentiles(cpu)
     return result
 
 
@@ -240,7 +256,9 @@ def summarize(data, split=None):
         # window belongs only to the active scan generation.
         if "generation" not in data or (integer(data["generation"]) and data["generation"] == k[0]):
             paired_layouts.append((row, peer))
-        for field in STAGES:
+        # Main-thread CPU overlaps the wall-clock stages. Keep it out of
+        # the residual calculation and accept exports without a CPU clock.
+        for field in (*STAGES, "mainThreadCpuMs"):
             if number(peer.get(field)):
                 values[field].append(peer[field])
         if integer(peer.get("bytes")):
@@ -262,6 +280,10 @@ def summarize(data, split=None):
             "nextFrameMs runs from apply completion to the next callback. No presentation timing or FPS.",
         ],
     }
+    if any("mainThreadCpuMs" in group for group in result["groups"].values()):
+        result["notes"].append(
+            "mainThreadCpuMs covers main-thread work from enqueue through callback entry. "
+            "It overlaps queueMs, rustMs, copyMs and mainMs.")
     if "pacing" in renderer:
         pacing = animation_pacing(renderer["pacing"])
         if pacing is None:
@@ -289,6 +311,11 @@ def summarize(data, split=None):
         ])
         if "withLongTask" not in result["slowFrames"]:
             result["notes"].append("Long Task observations unavailable.")
+        if "byTrigger" in result["slowFrames"]:
+            result["notes"].append(
+                "byTrigger groups slow gaps by the first new mark for the ending callback. "
+                "A trigger can arrive after a delay has already started. "
+                "none means no new mark. waitMs excludes rAF timestamps earlier than the mark.")
     if "frameTrace" in renderer:
         result["engineFrames"] = engine_frames(rows(renderer, "frameTrace"))
         result["notes"].extend([

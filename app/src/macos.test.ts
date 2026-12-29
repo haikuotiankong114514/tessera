@@ -499,6 +499,7 @@ describe('macOS engine frame diagnostics', () => {
       { phase: 'resize', waitMs: 18, intervalMs: 18 },
     ]);
     expect(api.measure().pacing).toMatchObject({ intervals: 5, over25ms: 1, maxIntervalMs: 44 });
+    expect(api.measure().slowFrameTrace).toMatchObject([{ phase: 'hover', trigger: 'none', intervalMs: 44 }]);
     await reply(1, layout([]));
   });
 
@@ -519,13 +520,33 @@ describe('macOS engine frame diagnostics', () => {
     const report = api.measure();
     expect(report.layoutTrace[1]).toMatchObject({ startMs: 14, roundTripMs: 40 });
     expect(report.slowFrameTrace).toEqual([
-      { phase: 'hover', startMs: 14, endMs: 95, intervalMs: 61, previousDrawMs: 0, layoutWorkMs: 0 },
+      { phase: 'hover', trigger: 'selection', waitMs: 21, startMs: 14, endMs: 95, intervalMs: 61,
+        previousDrawMs: 0, layoutWorkMs: 0 },
     ]);
     expect(report.longTaskTrace).toBeUndefined();
     update({ generation: 2 });
     expect(api.measure().slowFrameTrace).toEqual([]);
     update({ traceLayouts: false });
     expect(api.measure().slowFrameTrace).toBeUndefined();
+  });
+
+  it('records only the first new trigger and omits waits for earlier rAF timestamps', async () => {
+    const { api, update, reply, input, draw } = web;
+    update({ traceLayouts: true, reduced: false });
+    await reply(0, layout([small]));
+    await tick(8);
+    input('pointermove', 10);
+    await tick(6);
+    await vi.advanceTimersByTimeAsync(40);
+    update({ filter: 2 });
+    input('pointerdown', 10);
+    draw(50); // First trigger at 54, after the rAF timestamp.
+    const report = api.measure();
+    expect(report.frameTrace.at(-1)).toEqual({ phase: 'filter', intervalMs: 36 });
+    expect(report.slowFrameTrace).toEqual([
+      { phase: 'hover', trigger: 'filter', startMs: 14, endMs: 54, intervalMs: 36,
+        previousDrawMs: 0, layoutWorkMs: 0 },
+    ]);
   });
 
   it('retains only slow intervals, with preceding draw and synchronous layout work', () => {
@@ -542,7 +563,7 @@ describe('macOS engine frame diagnostics', () => {
     }
     const gaps = trace.snapshot().slowFrameTrace;
     expect(gaps).toHaveLength(120);
-    expect(gaps[0]).toEqual({ phase: 'unknown', startMs: 66, endMs: 106, intervalMs: 40,
+    expect(gaps[0]).toEqual({ phase: 'unknown', trigger: 'none', startMs: 66, endMs: 106, intervalMs: 40,
       previousDrawMs: 17, layoutWorkMs: 18 });
     expect(gaps.at(-1)?.layoutWorkMs).toBe(18);
   });

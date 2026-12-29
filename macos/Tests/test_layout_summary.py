@@ -20,6 +20,19 @@ def export(web, native):
 
 
 class SummaryTests(unittest.TestCase):
+    def test_cpu_time_is_optional_and_does_not_change_elapsed_remainder(self):
+        data = export([dict(WEB, startMs=20), dict(WEB, id=2), dict(WEB, id=3)],
+                      [dict(NATIVE, mainThreadCpuMs=6.5), dict(NATIVE, id=2),
+                       dict(NATIVE, id=3, mainThreadCpuMs=True)])
+        data["renderer"]["slowFrameTrace"] = [
+            dict(phase="hover", startMs=5, endMs=40, intervalMs=35, previousDrawMs=2, layoutWorkMs=0)]
+        result = summarize(data)
+        group = result["groups"]["200 applied"]
+        self.assertEqual(group["mainThreadCpuMs"], dict(n=1, p50=6.5, p95=6.5))
+        self.assertEqual(group["unattributedMs"], dict(n=3, p50=20, p95=20))
+        self.assertEqual(result["slowFrames"]["mainThreadCpuMs"], group["mainThreadCpuMs"])
+        self.assertNotIn("mainThreadCpuMs", summarize(export([WEB], [NATIVE]))["groups"]["200 applied"])
+
     def test_pacing_preserves_full_session_and_discards_unknown_fields(self):
         data = export([], [])
         p = data["renderer"]["pacing"] = dict(
@@ -75,6 +88,7 @@ class SummaryTests(unittest.TestCase):
         ]
         trace = summarize(data)["slowFrames"]
         self.assertEqual(trace["byPreviousPhase"], {"layout": 1, "hover": 2})
+        self.assertNotIn("byTrigger", trace)
         self.assertEqual(trace["callbackGapMs"], dict(n=3, p50=40, p95=60))
         self.assertEqual(trace["afterHeavyDraw"], 1)
         self.assertEqual(trace["withLayoutWork"], 2)
@@ -83,6 +97,21 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(trace["withMatchedRoundTrip"], 2)
         self.assertEqual(trace["matchedRequests"], 1)
         self.assertEqual(trace["nativeStagesMs"]["mainMs"], dict(n=1, p50=4, p95=4))
+
+    def test_slow_frame_triggers_distinguish_continuations_from_missing_marks(self):
+        row = dict(phase="hover", startMs=5, endMs=40, intervalMs=35, previousDrawMs=1, layoutWorkMs=0)
+        trace = summarize({"slowFrameTrace": [
+            row, dict(row, trigger="none", waitMs=9), dict(row, trigger="filter"),
+            dict(row, trigger="layout", waitMs=0), dict(row, trigger="layout", waitMs=4),
+            dict(row, trigger="layout", waitMs=True), dict(row, trigger="filter", waitMs=-1),
+            dict(row, trigger="private"), dict(row, trigger=["private"]),
+        ]})["slowFrames"]
+        self.assertEqual(trace["byPreviousPhase"], {"hover": 9})
+        self.assertEqual(trace["byTrigger"], {
+            "none": {"rows": 1}, "filter": {"rows": 2, "waitMs": {"n": 0}},
+            "layout": {"rows": 3, "waitMs": dict(n=2, p50=2, p95=4)},
+        })
+        self.assertNotIn("private", json.dumps(trace, allow_nan=False))
 
     def test_slow_frame_validation_and_missing_long_task_observations(self):
         data = export([WEB], [NATIVE])  # Legacy trace with no start time.

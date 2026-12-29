@@ -3,7 +3,10 @@
 const limit = 120;
 export type FramePhase = 'resize' | 'hover' | 'selection' | 'filter' | 'layout';
 type Gap = {
+  // The previous frame's phase can be inherited over many callbacks.
+  // Only a fresh mark for the callback ending the gap counts as a trigger.
   phase: FramePhase | 'unknown'; intervalMs: number;
+  trigger: FramePhase | 'none'; waitMs?: number;
   startMs: number; endMs: number; previousDrawMs: number; layoutWorkMs: number;
 };
 type Task = { startMs: number; durationMs: number };
@@ -53,14 +56,17 @@ export class SlowFrames {
   layout(ms: number) { this.layoutWorkMs += ms; }
 
   frame(previous: { phase?: FramePhase; at: number; startedMs: number; drawMs: number } | null,
-        now: number, startedMs: number) {
+        now: number, startedMs: number, trigger?: FramePhase, waitMs?: number) {
     if (previous && now - previous.at > 25) {
       if (this.gaps.length === limit) this.gaps.shift();
-      this.gaps.push({
+      const gap: Gap = {
         phase: previous.phase ?? 'unknown', intervalMs: now - previous.at,
+        trigger: trigger ?? 'none',
         startMs: previous.startedMs, endMs: startedMs,
         previousDrawMs: previous.drawMs, layoutWorkMs: this.layoutWorkMs,
-      });
+      };
+      if (trigger && waitMs !== undefined) gap.waitMs = waitMs;
+      this.gaps.push(gap);
     }
     this.layoutWorkMs = 0;
   }

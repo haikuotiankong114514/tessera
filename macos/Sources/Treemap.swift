@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 @preconcurrency import WebKit
@@ -283,6 +284,7 @@ struct Treemap: NSViewRepresentable {
         let hidden = store.mapHiddenIDs
         let trace = store.showRenderStatus || diagnosticsFile != nil ? UInt64(value("trace")) : nil
         let session = diagnostics.session
+        let mainCpuQueued = trace == nil ? 0 : clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         let queued = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         store.worker.async { [weak self] in
           let started = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
@@ -298,6 +300,7 @@ struct Treemap: NSViewRepresentable {
           let copied = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
           DispatchQueue.main.async {
             let received = trace == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+            let mainCpuReceived = trace == nil ? 0 : clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             guard let self, let urlSchemeTask = self.tasks[key] else { return }
             guard self.store.searchID == searchID else {
               self.finish(urlSchemeTask, key: key, data: nil, mime: "text/plain", code: 412)
@@ -317,7 +320,8 @@ struct Treemap: NSViewRepresentable {
                 session: session, id: trace, generation: generation, view: view,
                 width: width, height: height, force: force, bytes: data.count, queued: queued,
                 started: started, returned: returned, copied: copied, received: received,
-                finished: DispatchTime.now().uptimeNanoseconds)
+                finished: DispatchTime.now().uptimeNanoseconds,
+                mainCpuQueued: mainCpuQueued, mainCpuReceived: mainCpuReceived)
             }
           }
         }
