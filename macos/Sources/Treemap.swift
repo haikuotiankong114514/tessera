@@ -41,7 +41,7 @@ struct Treemap: NSViewRepresentable {
     let store: Store
     weak var web: WKWebView?
     var tasks = [ObjectIdentifier: WKURLSchemeTask]()
-    var lastProps: MapState?
+    var updates = MapUpdates()
     var diagnosticGeneration: UInt32?
     var diagnostics = LayoutDiagnostics()
     private let diagnosticsFile: URL? = {
@@ -66,20 +66,19 @@ struct Treemap: NSViewRepresentable {
         lang: Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh-CN" : "en",
         active: store.active && !(web.window?.isMiniaturized ?? false),
         showStats: store.showRenderStatus, filter: store.categoryFilter)
-      if next != lastProps {
+      let lastProps = updates.last
+      if var props = updates.message(for: next) {
         if lastProps?.generation != next.generation ||
           (diagnosticsFile == nil && lastProps?.showStats == true && !next.showStats)
         {
           diagnostics.reset()
         }
-        lastProps = next
-        var props = next.payload
         if diagnosticsFile != nil { props["traceLayouts"] = true }
         web.callAsyncJavaScript(
           "window.tessera?.update(state)", arguments: ["state": props], in: nil, in: .page
         ) { [weak self] result in
           if case .failure(let error) = result {
-            if self?.lastProps == next { self?.lastProps = nil }
+            if self?.updates.last == next { self?.updates = MapUpdates() }
             NSLog("Tessera render: %@", error.localizedDescription)
           }
         }
@@ -145,7 +144,7 @@ struct Treemap: NSViewRepresentable {
         let body = message.body as? [String: Any], let action = body["action"] as? String
       else { return }
       if action == "ready" {
-        lastProps = nil
+        updates = MapUpdates()
         store.webReady = true
         update()
         return

@@ -27,14 +27,28 @@ struct MapState: Equatable {
       && body["logical"] as? Bool == logical
   }
 
-  var payload: [String: Any] {
+  fileprivate func payload(orderedSelection: [UInt32]) -> [String: Any] {
     var props: [String: Any] = [
       "generation": generation, "view": view, "logical": logical, "scanning": scanning,
       "ready": ready, "rev": rev, "scheme": scheme, "accent": accent,
-      "selection": selection.sorted(), "reduced": reduced, "lang": lang,
+      "selection": orderedSelection, "reduced": reduced, "lang": lang,
       "active": active, "showStats": showStats,
     ]
     if let filter { props["filter"] = filter }
     return props
+  }
+}
+
+/// The renderer still receives a full snapshot on every actual change. A scan
+/// revision or theme change can reuse the previously sorted selection.
+struct MapUpdates {
+  private(set) var last: MapState?
+  private var orderedSelection: [UInt32] = []
+
+  mutating func message(for next: MapState) -> [String: Any]? {
+    guard next != last else { return nil }
+    if next.selection != last?.selection { orderedSelection = next.selection.sorted() }
+    last = next
+    return next.payload(orderedSelection: orderedSelection)
   }
 }

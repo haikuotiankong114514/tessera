@@ -14,12 +14,13 @@ extension NativeTests {
     func canonical(_ props: [String: Any]) throws -> Data {
       try JSONSerialization.data(withJSONObject: props, options: [.sortedKeys])
     }
-    let bytes = try canonical(state.payload)
+    var updates = MapUpdates()
+    let bytes = try canonical(updates.message(for: state)!)
     let reference = try canonical(expected)
     assert(bytes == reference)
     var same = state
     same.selection = [2, 13]
-    assert(same == state)
+    assert(same == state && updates.message(for: same) == nil)
     let mutations: [(inout MapState) -> Void] = [
       { $0.generation += 1 }, { $0.view = 20 }, { $0.logical.toggle() }, { $0.scanning.toggle() },
       { $0.ready.toggle() }, { $0.rev += 1 }, { $0.scheme = "dark" }, { $0.accent = "#ff00ff" },
@@ -29,7 +30,9 @@ extension NativeTests {
     for mutate in mutations {
       var changed = state
       mutate(&changed)
-      let updated = try canonical(changed.payload)
+      let updated = try canonical(updates.message(for: changed)!)
+      let restored = try canonical(updates.message(for: state)!)
+      assert(restored == bytes)
       assert(changed != state && updated != bytes)
     }
     var body = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]

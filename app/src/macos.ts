@@ -149,7 +149,12 @@ observer.observe(document.documentElement);
 function watchScale() {
   matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => { if (!disposed) { resize(); watchScale(); } }, { once: true });
 }
-function select(ids: number[]) { host.sel = new Set(ids); engine.kick(); post('select', { ids }); }
+function select(ids: Set<number>) {
+  host.sel = ids;
+  if (!ids.size) lastSelected = null;
+  engine.kick();
+  post('select', { ids: [...ids] });
+}
 let hoverRequest: AbortController | null = null;
 let hoverTimer: number | undefined;
 let tipWidth = 0;
@@ -230,28 +235,56 @@ canvas.addEventListener('pointerleave', () => {
   clearHover();
   engine.kick();
 });
-canvas.addEventListener('pointerdown', event=>{
-  if (event.button !== 0 || !interactive()) return; canvas.focus(); const hit=engine.hit(event.offsetX,event.offsetY);
-  if(!hit || !isNodeId(hit.id)) {select([]);return;}
-  const ids=new Set(host.sel);
-  if(event.shiftKey && lastSelected!==null){
-    const siblings=engine.drawList.filter(it=>!it.rm && it.r.parent===hit.r.parent && isNodeId(it.id));
-    const a=siblings.findIndex(it=>it.id===lastSelected),b=siblings.findIndex(it=>it.id===hit.id);
-    if(!event.metaKey)ids.clear();
-    if(a>=0 && b>=0)for(const it of siblings.slice(Math.min(a,b),Math.max(a,b)+1))ids.add(it.id);else ids.add(hit.id);
-  }else if(event.metaKey){if(ids.has(hit.id))ids.delete(hit.id);else ids.add(hit.id);}else {ids.clear();ids.add(hit.id);}
-  lastSelected=hit.id;select([...ids]);
-});
-canvas.addEventListener('dblclick',e=>{if (!interactive()) return; const hit=engine.hit(e.offsetX,e.offsetY);if(hit && hit.r.kind!==Kind.File)post('navigate',{id:hit.r.target});});
-canvas.addEventListener('contextmenu',e=>{e.preventDefault();if (!interactive()) return; const hit=engine.hit(e.offsetX,e.offsetY);if(hit && isNodeId(hit.id) && !host.sel.has(hit.id))select([hit.id]);post('context');});
-canvas.addEventListener('keydown',e=>{
-  if (e.metaKey || e.ctrlKey || e.altKey || !interactive()) return;
-  if(e.key==='Enter'){ const id=[...host.sel][0];const it=engine.items.get(id);if(it && !it.rm && it.r.kind!==Kind.File){post('navigate',{id:it.r.target});e.preventDefault();} }
-  else if(e.key.startsWith('Arrow')){
-    const next = engine.neighbor([...host.sel].at(-1), e.key as 'ArrowLeft', r => isNodeId(r.id));
-    if (next) select([next.id]); e.preventDefault();
+canvas.addEventListener('pointerdown', event => {
+  if (event.button !== 0 || !interactive()) return;
+  canvas.focus();
+  const hit = engine.hit(event.offsetX, event.offsetY);
+  if (!hit || !isNodeId(hit.id)) {
+    select(new Set());
+    return;
   }
-  else if(e.key==='Escape')select([]);
+  // Replacing a selection shouldn't first copy every ID in a large native list.
+  const ids = event.metaKey ? new Set(host.sel) : new Set<number>();
+  if (event.shiftKey && lastSelected !== null) {
+    const siblings = engine.drawList.filter(it => !it.rm && it.r.parent === hit.r.parent && isNodeId(it.id));
+    const a = siblings.findIndex(it => it.id === lastSelected);
+    const b = siblings.findIndex(it => it.id === hit.id);
+    if (a >= 0 && b >= 0) {
+      for (let i = Math.min(a, b); i <= Math.max(a, b); i++) ids.add(siblings[i].id);
+    } else ids.add(hit.id);
+  } else if (ids.has(hit.id)) ids.delete(hit.id);
+  else ids.add(hit.id);
+  lastSelected = hit.id;
+  select(ids);
+});
+canvas.addEventListener('dblclick', event => {
+  if (!interactive()) return;
+  const hit = engine.hit(event.offsetX, event.offsetY);
+  if (hit && hit.r.kind !== Kind.File) post('navigate', { id: hit.r.target });
+});
+canvas.addEventListener('contextmenu', event => {
+  event.preventDefault();
+  if (!interactive()) return;
+  const hit = engine.hit(event.offsetX, event.offsetY);
+  if (hit && isNodeId(hit.id) && !host.sel.has(hit.id)) select(new Set([hit.id]));
+  post('context');
+});
+canvas.addEventListener('keydown', event => {
+  if (event.metaKey || event.ctrlKey || event.altKey || !interactive()) return;
+  if (event.key === 'Enter') {
+    const [first] = host.sel;
+    const it = first === undefined ? undefined : engine.items.get(first);
+    if (it && !it.rm && it.r.kind !== Kind.File) {
+      post('navigate', { id: it.r.target });
+      event.preventDefault();
+    }
+  } else if (event.key.startsWith('Arrow')) {
+    let last: number | undefined;
+    for (const id of host.sel) last = id;
+    const next = engine.neighbor(last, event.key as 'ArrowLeft', r => isNodeId(r.id));
+    if (next) select(new Set([next.id]));
+    event.preventDefault();
+  } else if (event.key === 'Escape') select(new Set());
 });
 function appearance() {
   if (!state) return;

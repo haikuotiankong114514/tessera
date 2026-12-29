@@ -404,6 +404,18 @@ describe('macOS map interaction', () => {
     ]);
   });
 
+  it('replaces a large list selection and clears the Shift anchor on Escape', async () => {
+    const { input, reply, posts } = web;
+    web.update({ selection: Array.from({ length: 10000 }, (_, i) => i + 100) });
+    await reply(0, layout([tile(1, 0), tile(2, 100), folder]));
+    input('pointerdown', 50);
+    input('keydown', 0, { key: 'Escape' });
+    input('pointerdown', 250, { shiftKey: true });
+    expect(posts.slice(1)).toMatchObject([
+      { action: 'select', ids: [1] }, { action: 'select', ids: [] }, { action: 'select', ids: [3] },
+    ]);
+  });
+
   it('aborts a deferred name lookup when the pointer leaves and ignores its late response', async () => {
     const { calls, input, reply, tip } = web;
     web.update();
