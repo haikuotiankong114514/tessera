@@ -1,6 +1,30 @@
 import AppKit
 import SwiftUI
 
+// Observe input, not bounds changes. Restoring a page, relayout and
+// scrollRowToVisible must never start another request on their own.
+private final class FileScrollView: NSScrollView {
+  override func scrollWheel(with event: NSEvent) {
+    super.scrollWheel(with: event)
+    guard let table = documentView as? NSTableView else { return }
+    (table.delegate as? FileList.Coordinator)?.scrolled(
+      table, deltaY: event.scrollingDeltaY, phase: event.phase, momentum: event.momentumPhase)
+  }
+}
+
+private final class FileTable: NSTableView {
+  override func keyDown(with event: NSEvent) {
+    let oldTop = visibleRect.minY
+    let oldRow = selectedRow
+    super.keyDown(with: event)
+    // Down Arrow, Page Down and End. Leave system shortcuts to AppKit.
+    guard [125, 121, 119].contains(event.keyCode),
+      event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+      visibleRect.minY > oldTop || selectedRow > oldRow else { return }
+    (delegate as? FileList.Coordinator)?.approachedEnd(self)
+  }
+}
+
 /// AppKit asks for visible rows only. Keep the ID snapshot used to render
 /// those rows until the next update, including during a live reorder.
 struct FileList: NSViewRepresentable {
@@ -9,10 +33,10 @@ struct FileList: NSViewRepresentable {
   func makeCoordinator() -> Coordinator { Coordinator(store) }
 
   func makeNSView(context: Context) -> NSScrollView {
-    let scroll = NSScrollView()
+    let scroll = FileScrollView()
     scroll.hasVerticalScroller = true
     scroll.autohidesScrollers = true
-    let table = NSTableView(frame: scroll.contentView.bounds)
+    let table = FileTable(frame: scroll.contentView.bounds)
     table.headerView = nil
     table.rowHeight = 24
     table.allowsMultipleSelection = true
@@ -49,6 +73,7 @@ struct FileList: NSViewRepresentable {
     private var logical = false
     private var more = false
     private var updating = false
+    private var wheelMayAppend = false
     private var selection = Set<UInt32>()
     private weak var moreButton: NSButton?
     private var view: UInt32?
@@ -57,6 +82,7 @@ struct FileList: NSViewRepresentable {
     init(_ store: Store) { self.store = store }
 
     func detach() {
+      wheelMayAppend = false
       moreButton?.target = nil
       moreButton = nil
       generation = nil
@@ -71,6 +97,7 @@ struct FileList: NSViewRepresentable {
       defer { updating = false }
       let hasMore = store.listHasMore && !store.isScanning
       let moved = view != store.view || generation != store.generation
+      if moved || logical != store.logical || !store.listVisible { wheelMayAppend = false }
       let changed = moved || logical != store.logical || more != hasMore || rows != store.entries
       if changed {
         let oldCount = rows.count
@@ -142,8 +169,38 @@ struct FileList: NSViewRepresentable {
       store.navigate(rows[row].id)
     }
 
+    // A touch gesture may end before its momentum starts. Keep its allowance
+    // through that transition, but never rearm it on an inertial event.
+    func scrolled(_ table: NSTableView, deltaY: CGFloat, phase: NSEvent.Phase, momentum: NSEvent.Phase) {
+      let discrete = phase.isEmpty && momentum.isEmpty
+      if phase.contains(.cancelled) || momentum.contains(.cancelled) || momentum.contains(.ended) {
+        wheelMayAppend = false
+        return
+      }
+      if discrete || phase.contains(.began) { wheelMayAppend = true }
+      defer { if discrete { wheelMayAppend = false } }
+      guard wheelMayAppend, deltaY < 0,
+        discrete || phase.contains(.began) || phase.contains(.changed)
+          || momentum.contains(.began) || momentum.contains(.changed) else { return }
+      approachedEnd(table)
+    }
+
+    func approachedEnd(_ table: NSTableView) {
+      guard current, more, !updating, !rows.isEmpty else { return }
+      let visible = table.rows(in: table.visibleRect.intersection(table.bounds))
+      guard visible.length > 0, NSMaxRange(visible) >= rows.count - 8 else { return }
+      appendPage()
+    }
+
     @objc private func loadMore(_ sender: NSButton) {
-      guard current, sender === moreButton, more, rows == store.entries else { return }
+      guard sender === moreButton else { return }
+      appendPage()
+    }
+
+    private func appendPage() {
+      wheelMayAppend = false
+      guard current, more, !updating, !store.listLoading, !store.isScanning,
+        logical == store.logical, rows == store.entries else { return }
       store.loadList(reset: false)
     }
 

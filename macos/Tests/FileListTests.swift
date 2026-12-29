@@ -254,7 +254,86 @@ extension NativeTests {
     try wait { store.status.done && !store.listLoading && store.entries.count == 100 }
     layout()
     assert(table.numberOfRows == 101 && table.selectedRowIndexes.isEmpty)
-    store.loadList(reset: false)
+
+    // An actual downward gesture may reach the threshold during inertia.
+    // Layout and programmatic scrolls do not represent new user input.
+    func wheel(_ y: CGFloat, _ phase: NSEvent.Phase, momentum: NSEvent.Phase = []) {
+      coordinator.scrolled(table, deltaY: y, phase: phase, momentum: momentum)
+    }
+    table.scrollRowToVisible(0)
+    layout()
+    wheel(-1, .began)
+    wheel(0, .ended)
+    assert(!store.listLoading)
+    _ = footer()
+    layout()
+    assert(!store.listLoading && store.entries.count == 100)
+    wheel(-1, [], momentum: .began)
+    assert(store.listLoading)
+    wheel(-1, [], momentum: .changed)
+    try wait { !store.listLoading }
+    layout()
+    assert(table.numberOfRows == 201 && store.selection.isEmpty)
+    _ = footer()
+    wheel(-1, [], momentum: .changed)
+    wheel(0, [], momentum: .ended)
+    wheel(-1, [], momentum: .changed)
+    wheel(1, [])
+    wheel(1, .began)
+    wheel(0, .cancelled)
+    wheel(-1, [], momentum: .changed)
+    assert(!store.listLoading && store.entries.count == 200)
+
+    // Exercise the NSScrollView input path with a local, phase-less wheel
+    // event and close before the serial worker can publish the final page.
+    let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                        wheel1: -16, wheel2: 0, wheel3: 0)!
+    let scrollEvent = NSEvent(cgEvent: event)!
+    assert(scrollEvent.scrollingDeltaY < 0 && scrollEvent.phase.isEmpty)
+    var counts = [Int]()
+    let changes = store.$entries.dropFirst().sink { counts.append($0.count) }
+    table.enclosingScrollView!.scrollWheel(with: scrollEvent)
+    assert(store.listLoading)
+    store.listVisible = false
+    layout()
+    wheel(-1, [])
+    assert(store.entries.isEmpty && !store.listLoading)
+    store.listVisible = true
+    try wait { !store.listLoading }
+    layout()
+    changes.cancel()
+    assert(counts == [0, 200] && table.numberOfRows == 201)
+
+    // AppKit still moves the selection and keeps focus before the append.
+    _ = cell(198)
+    table.selectRowIndexes([197], byExtendingSelection: false)
+    assert(window.makeFirstResponder(table))
+    let down = NSEvent.keyEvent(
+      with: .keyDown, location: .zero, modifierFlags: [.numericPad, .function],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+      context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}",
+      isARepeat: false, keyCode: 125)!
+    table.keyDown(with: down)
+    assert(store.listLoading && table.selectedRow == 198)
+    let selectedID = store.entries[198].id
+    try wait { !store.listLoading }
+    layout()
+    assert(!store.listHasMore && table.numberOfRows == 213)
+    assert(store.selection == [selectedID] && window.firstResponder === table)
+    _ = cell(212)
+    wheel(-1, .began)
+    assert(!store.listLoading)
+
+    // An old gesture must not carry into the next scan. A fresh request can
+    // still be cancelled immediately on window close.
+    store.rescan()
+    try wait { store.status.done && !store.listLoading && store.entries.count == 100 }
+    layout()
+    _ = cell(94)
+    wheel(-1, [], momentum: .changed)
+    assert(!store.listLoading)
+    wheel(-1, .began)
+    assert(store.listLoading)
     store.close()
     assert(store.entries.isEmpty && !store.listHasMore && !store.listLoading && !store.canDelete)
   }
